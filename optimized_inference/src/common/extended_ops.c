@@ -25,15 +25,25 @@ dpdf_dense *dpdf_dense_create(const float *w,const float *bias,int k,int n,int p
     if (tiled && (tiled!=64 || n%64)) return NULL;
     dpdf_dense *d=calloc(1,sizeof(*d)); if (!d) return NULL;
     d->k=k; d->n=n; d->kp=(k+7)/8*8; d->np=precision==8 ? (n+7)/8*8 : (n+31)/32*32; d->precision=precision; /* INT8 has an exact eight-output tail. */
-    d->w=calloc((size_t)d->kp*d->np,sizeof(float));
     d->bias=calloc(d->np,sizeof(float));
+    if (!d->bias) { dpdf_dense_destroy(d); return NULL; }
+    int needs_fp32=1;
+#if defined(DPDF_X86_DISPATCH) && defined(DPDF_LAB_DENSE_TILED256)
+    if (precision==8 && tiled==64 && k==256 && n==768 && dpdf_qtry_create_tiled64_256x768(w,&d->q)) {
+        if (!d->q) { dpdf_dense_destroy(d); return NULL; }
+        needs_fp32=0;
+    }
+#endif
+    if (needs_fp32) d->w=calloc((size_t)d->kp*d->np,sizeof(float));
     if (d->k!=d->kp) d->x=calloc((size_t)48*d->kp,sizeof(float));
     if (d->n!=d->np) d->y=malloc((size_t)48*d->np*sizeof(float));
-    if (!d->w || !d->bias || (d->k!=d->kp && !d->x) || (d->n!=d->np && !d->y)) { dpdf_dense_destroy(d); return NULL; }
-    for (int j=0;j<k;++j) for (int c=0;c<n;++c) {
-        float v=w[tiled?(c/64)*k*64+j*64+c%64:j*n+c];
-        if (!isfinite(v) || (precision==16 && fabsf(v)>65504)) { dpdf_dense_destroy(d); return NULL; }
-        d->w[j*d->np+c]=v;
+    if ((needs_fp32 && !d->w) || (d->k!=d->kp && !d->x) || (d->n!=d->np && !d->y)) { dpdf_dense_destroy(d); return NULL; }
+    if (needs_fp32) {
+        for (int j=0;j<k;++j) for (int c=0;c<n;++c) {
+            float v=w[tiled?(c/64)*k*64+j*64+c%64:j*n+c];
+            if (!isfinite(v) || (precision==16 && fabsf(v)>65504)) { dpdf_dense_destroy(d); return NULL; }
+            d->w[j*d->np+c]=v;
+        }
     }
     if (bias) memcpy(d->bias,bias,n*sizeof(float));
     d->affine=dpdf_affine_scalar;
@@ -43,7 +53,7 @@ dpdf_dense *dpdf_dense_create(const float *w,const float *bias,int k,int n,int p
         d->half=malloc((size_t)d->kp*d->np*sizeof(uint16_t));
         if (!d->half) { dpdf_dense_destroy(d); return NULL; }
         dpdf_pack_fp16(d->w,d->half,(size_t)d->kp*d->np);
-    } else if (precision==8) {
+    } else if (precision==8 && !d->q) {
         d->q=dpdf_qcreate(d->w,d->kp,d->np);
         if (!d->q) { dpdf_dense_destroy(d); return NULL; }
     }

@@ -5,6 +5,52 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+
+#ifdef DPDF_X86_DISPATCH
+#include <xmmintrin.h>
+/* Pointwise output and its following ReLU have disjoint buffers. */
+static inline __attribute__((target("avx2"))) void relu_weave2(const float *restrict a, const float *restrict b,
+                               float *restrict y, size_t words)
+{
+    for (size_t i = 0; i < words; ++i) {
+        const float x = a[i], z = b[i];
+        y[2*i] = x > 0.0f ? x : 0.0f;
+        y[2*i+1] = z > 0.0f ? z : 0.0f;
+    }
+}
+
+static inline __attribute__((target("avx2"))) void relu_weave3(const float *restrict a, const float *restrict b,
+                               const float *restrict c, float *restrict y, size_t words)
+{
+    for (size_t i = 0; i < words; ++i) {
+        const float x = a[i], z = b[i], v = c[i];
+        y[3*i] = x > 0.0f ? x : 0.0f;
+        y[3*i+1] = z > 0.0f ? z : 0.0f;
+        y[3*i+2] = v > 0.0f ? v : 0.0f;
+    }
+}
+
+static inline int dpdf_try_phasewise_cm64(
+    dpdf_dense *dense, const float *first, const float *second,
+    const float *third, int width, float *phases, float *output)
+{
+    if ((_mm_getcsr() & _MM_MASK_MASK) != _MM_MASK_MASK)
+        return 0;
+    const size_t words = (size_t)width * 64;
+    if (!dpdf_dense_run_cm64(dense,first,phases,width) ||
+        !dpdf_dense_run_cm64(dense,second,phases+words,width))
+        return 0;
+    if (third == NULL) {
+        relu_weave2(phases,phases+words,output,words);
+    } else {
+        if (!dpdf_dense_run_cm64(dense,third,phases+2*words,width))
+            return 0;
+        relu_weave3(phases,phases+words,phases+2*words,output,words);
+    }
+    return 1;
+}
+#endif
+
 struct dpdf_model {
     float *weights, *arena;
     void *weight_allocation;
@@ -663,6 +709,9 @@ for (int i=0;i<2560;++i) (m->arena+101488)[i]=(m->arena+74352)[i]+(m->arena+7691
 dpdf_convop_run(m->conv[8],(m->arena+101488),(m->arena+74352));
 /* 218: Conv /model/erb_dec/convt3/convt3.0/convs.1/Conv */
 dpdf_convop_run(m->conv[9],(m->arena+101488),(m->arena+76912));
+#ifdef DPDF_X86_DISPATCH
+if (!dpdf_try_phasewise_cm64(m->dense[171], m->arena + 74352, m->arena + 76912, NULL, 40, m->arena + 116336, m->arena + 74352)) {
+#endif
 /* 219: Concat /model/erb_dec/convt3/convt3.0/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+116336)+b*5120+0,(m->arena+74352)+b*2560,2560*sizeof(float));
 for (int b=0;b<1;++b) memcpy((m->arena+116336)+b*5120+2560,(m->arena+76912)+b*2560,2560*sizeof(float));
@@ -678,6 +727,9 @@ m->transpose((m->arena+126576),(m->arena+116336),80,64);
 }
 /* 224: Relu /model/erb_dec/convt3/convt3.3/Relu */
 for (int i=0;i<5120;++i) (m->arena+74352)[i]=((m->arena+116336)[i]>0?(m->arena+116336)[i]:0.0f);
+#ifdef DPDF_X86_DISPATCH
+}
+#endif
 /* 225: Conv /model/erb_dec/conv2p/conv2p.0/Conv */
 dpdf_convop_run(m->conv[10],(m->arena+69232),(m->arena+116336));
 /* 226: Relu /model/erb_dec/conv2p/conv2p.2/Relu */
@@ -688,6 +740,9 @@ for (int i=0;i<5120;++i) (m->arena+116336)[i]=(m->arena+69232)[i]+(m->arena+7435
 dpdf_convop_run(m->conv[11],(m->arena+116336),(m->arena+121456));
 /* 229: Conv /model/erb_dec/convt2/convt2.0/convs.1/Conv */
 dpdf_convop_run(m->conv[12],(m->arena+116336),(m->arena+126576));
+#ifdef DPDF_X86_DISPATCH
+if (!dpdf_try_phasewise_cm64(m->dense[172], m->arena + 121456, m->arena + 126576, NULL, 80, m->arena + 69232, m->arena + 116336)) {
+#endif
 /* 230: Concat /model/erb_dec/convt2/convt2.0/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+69232)+b*10240+0,(m->arena+121456)+b*5120,5120*sizeof(float));
 for (int b=0;b<1;++b) memcpy((m->arena+69232)+b*10240+5120,(m->arena+126576)+b*5120,5120*sizeof(float));
@@ -703,6 +758,9 @@ m->transpose((m->arena+141936),(m->arena+69232),160,64);
 }
 /* 235: Relu /model/erb_dec/convt2/convt2.3/Relu */
 for (int i=0;i<10240;++i) (m->arena+116336)[i]=((m->arena+69232)[i]>0?(m->arena+69232)[i]:0.0f);
+#ifdef DPDF_X86_DISPATCH
+}
+#endif
 /* 236: Conv /model/erb_dec/conv1p/conv1p.0/Conv */
 dpdf_convop_run(m->conv[13],(m->arena+4896),(m->arena+69232));
 /* 237: Relu /model/erb_dec/conv1p/conv1p.2/Relu */
@@ -715,6 +773,9 @@ dpdf_convop_run(m->conv[14],(m->arena+69232),(m->arena+4896));
 dpdf_convop_run(m->conv[15],(m->arena+69232),(m->arena+116336));
 /* 241: Conv /model/erb_dec/convt1/convt1.0/convs.2/Conv */
 dpdf_convop_run(m->conv[16],(m->arena+69232),(m->arena+126576));
+#ifdef DPDF_X86_DISPATCH
+if (!dpdf_try_phasewise_cm64(m->dense[173], m->arena + 4896, m->arena + 116336, m->arena + 126576, 160, m->arena + 147056, m->arena + 116336)) {
+#endif
 /* 242: Concat /model/erb_dec/convt1/convt1.0/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+152176)+b*30720+0,(m->arena+4896)+b*10240,10240*sizeof(float));
 for (int b=0;b<1;++b) memcpy((m->arena+152176)+b*30720+10240,(m->arena+116336)+b*10240,10240*sizeof(float));
@@ -731,6 +792,9 @@ m->transpose((m->arena+213616),(m->arena+147056),480,64);
 }
 /* 247: Relu /model/erb_dec/convt1/convt1.3/Relu */
 for (int i=0;i<30720;++i) (m->arena+116336)[i]=((m->arena+147056)[i]>0?(m->arena+147056)[i]:0.0f);
+#ifdef DPDF_X86_DISPATCH
+}
+#endif
 /* 248: Conv /model/erb_dec/conv0p/conv0p.0/Conv */
 dpdf_convop_run(m->conv[17],(m->arena+38512),(m->arena+147056));
 /* 249: Relu /model/erb_dec/conv0p/conv0p.2/Relu */

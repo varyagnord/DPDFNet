@@ -41,6 +41,11 @@ endfunction()
 # Keep AVX-VNNI optional both at build time and at model initialization.
 # Baseline objects must remain executable on AVX2/FMA CPUs without VNNI.
 option(DPDF_ENABLE_AVX_VNNI "Build runtime-dispatched AVX-VNNI kernels" ON)
+option(DPDF_LAB_WIDE_PAIR "Private single packed-pair experiment" ON)
+option(DPDF_LAB_CONV3 "Private exact three-tap row" ON)
+option(DPDF_LAB_DEPTHWISE_WIDE "Private exact AVX-512F depthwise taps" ON)
+option(DPDF_LAB_CONV3_WIDE "Private sixteen-lane three-tap row" ON)
+option(DPDF_ENABLE_AVX512F_GATES "Build the runtime-dispatched AVX-512F GRU gate" ON)
 # Retired experiment settings must fail rather than silently build the baseline.
 foreach(retired IN ITEMS DPDF_ENABLE_QUANTIZE4_REFINEMENT DPDF_ENABLE_VNNI_QUANTIZE4)
   if(DEFINED ${retired})
@@ -49,6 +54,19 @@ foreach(retired IN ITEMS DPDF_ENABLE_QUANTIZE4_REFINEMENT DPDF_ENABLE_VNNI_QUANT
 endforeach()
 include(CheckCSourceCompiles)
 include(CMakePushCheckState)
+if(DPDF_ENABLE_AVX512F_GATES OR (DPDF_LAB_CONV3 AND DPDF_LAB_CONV3_WIDE))
+  cmake_push_check_state(RESET)
+  check_c_source_compiles("#include <immintrin.h>
+    __attribute__((target(\"avx512f\"))) void gate(float *p) {
+      __m512 x = _mm512_loadu_ps(p);
+      _mm512_storeu_ps(p, _mm512_roundscale_ps(x, 8));
+    }
+    int main(void) { float data[16] = {0};
+      if (__builtin_cpu_supports(\"avx512f\")) gate(data);
+      return 0; }"
+    DPDF_COMPILER_HAS_AVX512F_GATES)
+  cmake_pop_check_state()
+endif()
 if(DPDF_ENABLE_AVX_VNNI)
   cmake_push_check_state(RESET)
   set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mavxvnni")
@@ -57,6 +75,24 @@ if(DPDF_ENABLE_AVX_VNNI)
       x = _mm256_dpbusd_avx_epi32(x, x, x);
       return __builtin_cpu_supports(\"avxvnni\") + _mm256_extract_epi32(x, 0); }"
     DPDF_COMPILER_HAS_AVX_VNNI)
+  cmake_pop_check_state()
+endif()
+
+if(DPDF_ENABLE_AVX_VNNI)
+  cmake_push_check_state(RESET)
+  check_c_source_compiles([=[
+    __attribute__((target("avx512f,avx512vl,avx512vnni"), noinline))
+    static void held_probe(void) {
+      __asm__ volatile ("vpbroadcastd 0(%%rsp), %%ymm16; vpdpbusd %%ymm16, %%ymm16, %%ymm16"
+                        ::: "ymm16");
+    }
+    int main(void) {
+      if (__builtin_cpu_supports("avx512f") &&
+          __builtin_cpu_supports("avx512vl") &&
+          __builtin_cpu_supports("avx512vnni"))
+        held_probe();
+      return 0;
+    }]=] DPDF_COMPILER_HAS_HELD256)
   cmake_pop_check_state()
 endif()
 foreach(size IN ITEMS 2 8)
@@ -70,6 +106,29 @@ foreach(size IN ITEMS 2 8)
   target_include_directories(backend${size} PRIVATE include src src/private)
   target_compile_definitions(backend${size} PRIVATE DPDF_MODEL_SIZE=${size}
     DPDF_X86_DISPATCH DPDF_QASM64 DPDF_QFUSED64 DPDF_QPAIR_FIXED)
+  if(size EQUAL 8)
+    target_compile_definitions(backend8 PRIVATE DPDF_LAB_QPACK_W7_AVX2)
+  endif()
+  if(size EQUAL 8)
+    target_compile_definitions(backend8 PRIVATE DPDF_LAB_GRU256_MODEL8)
+  endif()
+  if(size EQUAL 8)
+    target_compile_definitions(backend8 PRIVATE DPDF_LAB_DENSE_TILED256)
+  endif()
+
+  if(DPDF_LAB_CONV3)
+    target_sources(backend${size} PRIVATE src/common/conv3_avx2.c src/common/conv3_edges.c)
+    target_compile_definitions(backend${size} PRIVATE DPDF_LAB_CONV3)
+    if(DPDF_LAB_CONV3_WIDE AND DPDF_COMPILER_HAS_AVX512F_GATES)
+      target_sources(backend${size} PRIVATE src/common/conv3_avx512f.c)
+      target_compile_definitions(backend${size} PRIVATE DPDF_LAB_CONV3_WIDE)
+    endif()
+  endif()
+
+  if(DPDF_LAB_WIDE_PAIR)
+    target_sources(backend${size} PRIVATE src/common/dpdf_qaffine4pair64_packed512.S)
+    target_compile_definitions(backend${size} PRIVATE DPDF_LAB_WIDE_PAIR)
+  endif()
   target_compile_options(backend${size} PRIVATE
     -include "${CMAKE_CURRENT_SOURCE_DIR}/src/private/namespace${size}.h"
     $<$<COMPILE_LANGUAGE:C>:-fvisibility=hidden>)
@@ -77,6 +136,10 @@ foreach(size IN ITEMS 2 8)
     target_sources(backend2 PRIVATE ${model_dir}/qaffine256_fused_avx2.S
       ${model_dir}/qaffine4pair64_fused_avx2.S)
     target_compile_definitions(backend2 PRIVATE DPDF_QFUSED256 DPDF_QPAIR_FUSED64)
+  endif()
+  if(size EQUAL 8 AND DPDF_ENABLE_AVX_VNNI AND DPDF_COMPILER_HAS_HELD256)
+    target_sources(backend${size} PRIVATE ${model_dir}/qaffine64_held256.S)
+    target_compile_definitions(backend${size} PRIVATE DPDF_HAS_AVX512VL_ROW)
   endif()
   if(DPDF_ENABLE_AVX_VNNI AND DPDF_COMPILER_HAS_AVX_VNNI)
     target_compile_definitions(backend${size} PRIVATE DPDF_HAS_AVX_VNNI)
@@ -87,6 +150,10 @@ foreach(size IN ITEMS 2 8)
       target_sources(backend2 PRIVATE ${model_dir}/qaffine256_fused_vnni.S
         ${model_dir}/qaffine4pair64_fused_vnni.S)
     endif()
+  endif()
+  if(DPDF_ENABLE_AVX512F_GATES AND DPDF_COMPILER_HAS_AVX512F_GATES)
+    target_compile_definitions(backend${size} PRIVATE DPDF_HAS_AVX512F_GATES)
+    target_sources(backend${size} PRIVATE src/common/gates_avx512f.c)
   endif()
   if(size EQUAL 8)
     target_sources(backend8 PRIVATE src/models/dpdfnet2_48khz_hr/qaffine4pair64_fused_avx2.S)
@@ -101,9 +168,26 @@ foreach(size IN ITEMS 2 8)
   if(size EQUAL 8)
     target_compile_options(backend${size} PRIVATE -Wa,-mbranches-within-32B-boundaries)
   endif()
+  if(size EQUAL 8)
+    target_sources(backend${size} PRIVATE src/common/depthwise_shared_avx2.c)
+    target_compile_definitions(backend${size} PRIVATE DPDF_LAB_DEPTHWISE_SHARED)
+    if(DPDF_LAB_DEPTHWISE_WIDE AND DPDF_COMPILER_HAS_AVX512F_GATES)
+      target_sources(backend${size} PRIVATE src/common/depthwise_shared_avx512f.c)
+      target_compile_definitions(backend${size} PRIVATE DPDF_LAB_DEPTHWISE_WIDE)
+    endif()
+  endif()
   dpdf_compile(backend${size})
 endforeach()
 set_source_files_properties(src/common/avx2.c src/common/int8.c PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+set_source_files_properties(src/common/depthwise_shared_avx2.c PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mno-avx512f")
+set_source_files_properties(src/common/depthwise_shared_avx512f.c PROPERTIES
+  COMPILE_OPTIONS "-mavx2;-mfma;-mavx512f;-mno-avx512vl;-mno-avx512dq;-mno-avx512bw;-mno-avx512vnni")
+
+
+set_source_files_properties(src/common/conv3_avx2.c src/common/conv3_edges.c PROPERTIES
+  COMPILE_OPTIONS "-mavx2;-mfma;-mno-avx512f")
+set_source_files_properties(src/common/conv3_avx512f.c PROPERTIES
+  COMPILE_OPTIONS "-mavx2;-mfma;-mavx512f;-mno-avx512vl;-mno-avx512bw;-mno-avx512dq")
 set_source_files_properties(src/common/int8_vnni.c PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mavxvnni")
 set_source_files_properties(src/common/fp16.c PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 # Preserve the accepted VNNI machine code when aligning the AVX2/common backend.
@@ -147,6 +231,9 @@ foreach(pair IN ITEMS "dpdfnet_train;tools/train.c" "dpdfnet_benchmark;benchmark
   target_link_libraries(${target} PRIVATE dpdfnet m)
   dpdf_compile(${target})
 endforeach()
+if(DPDF_ENABLE_AVX512F_GATES AND DPDF_COMPILER_HAS_AVX512F_GATES)
+  target_compile_definitions(dpdfnet_train PRIVATE DPDF_TRAIN_AVX512F_GATES)
+endif()
 include(CTest)
 if(BUILD_TESTING)
   # Compare batched quantization directly with the ordered per-row algorithm.
@@ -160,6 +247,9 @@ if(BUILD_TESTING)
   add_test(NAME quantize4_contract COMMAND quantize4_contract)
   add_executable(public_contract tests/public_contract.c)
   target_link_libraries(public_contract PRIVATE dpdfnet m)
+  if(DPDF_LAB_WIDE_PAIR)
+    target_compile_definitions(public_contract PRIVATE DPDF_LAB_WIDE_PAIR)
+  endif()
   dpdf_compile(public_contract)
   add_test(NAME public_contract COMMAND public_contract
     "${CMAKE_CURRENT_SOURCE_DIR}/models/dpdfnet2_48khz_hr/weights.f32"
@@ -289,9 +379,20 @@ if(BUILD_TESTING)
       endforeach()
     endforeach()
   endif()
-  if(DPDF_ENABLE_AVX_VNNI AND DPDF_COMPILER_HAS_AVX_VNNI AND Python3_Interpreter_FOUND)
+  if(Python3_Interpreter_FOUND)
+    set(dpdf_isa_arguments)
+    if(DPDF_LAB_WIDE_PAIR)
+      list(APPEND dpdf_isa_arguments --wide-pair)
+    endif()
+    if(NOT (DPDF_ENABLE_AVX_VNNI AND DPDF_COMPILER_HAS_AVX_VNNI))
+      list(APPEND dpdf_isa_arguments --no-vnni)
+    endif()
+    if(DPDF_ENABLE_AVX512F_GATES AND DPDF_COMPILER_HAS_AVX512F_GATES)
+      list(APPEND dpdf_isa_arguments --avx512f-gates)
+    endif()
     add_test(NAME vnni_isa_contract COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/vnni_isa_contract.py" "${CMAKE_OBJDUMP}"
+      ${dpdf_isa_arguments}
       $<TARGET_OBJECTS:backend2> $<TARGET_OBJECTS:backend8>
       COMMAND_EXPAND_LISTS)
   endif()

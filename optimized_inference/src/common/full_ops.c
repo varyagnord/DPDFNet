@@ -23,6 +23,15 @@ void dpdf_conv(dpdf_axpy_fn axpy, const float *x, const float *w, const float *b
     if (axpy==dpdf_axpy_avx2 && sw>1 &&
         dpdf_depthwise_stride_avx2(x,w,bias,y,ci,hi,wi,co,ho,wo,
                                    kh,kw,sh,sw,ph,pw,group)) return;
+#ifdef DPDF_LAB_CONV3
+    if (axpy == dpdf_axpy_avx2 && kw == 3 && wi >= 80) {
+        __typeof__(dpdf_conv3_avx2) *row = dpdf_conv3_avx2;
+#ifdef DPDF_LAB_CONV3_WIDE
+        if (__builtin_cpu_supports("avx512f")) row = dpdf_conv3_avx512f;
+#endif
+        if (row(x,w,bias,y,ci,hi,wi,co,ho,wo,kh,kw,sh,sw,ph,pw,group)) return;
+    }
+#endif
     if (axpy==dpdf_axpy_avx2 && dpdf_conv_row_avx2(x,w,bias,y,ci,hi,wi,co,ho,wo,
                                                kh,kw,sh,sw,ph,pw,group)) return;
 #endif
@@ -50,7 +59,7 @@ void dpdf_conv(dpdf_axpy_fn axpy, const float *x, const float *w, const float *b
  * a/b: three disjoint contiguous 256-wide gates. out may equal old, a gate
  * slice or a b gate slice; other partial overlap is outside this contract.
  * Exception trap order is not promised; no fast-math/reassociation or FMA. */
-#if DPDF_MODEL_SIZE == 2
+#if DPDF_MODEL_SIZE == 2 || defined(DPDF_LAB_GRU256_MODEL8)
 static void dpdf_generated_gru256_scalar(const float *a,const float *b,
 #else
 void dpdf_generated_gru256_fused(const float *a,const float *b,
@@ -69,15 +78,26 @@ void dpdf_generated_gru256_fused(const float *a,const float *b,
         out[i]=update_product+candidate;
     }
 }
-#if DPDF_MODEL_SIZE == 2
+#if DPDF_MODEL_SIZE == 2 || defined(DPDF_LAB_GRU256_MODEL8)
 
 void dpdf_generated_gru256_fused(const float *a,const float *b,
                                const float *old,float *out) {
 #ifdef DPDF_X86_DISPATCH
+#if DPDF_MODEL_SIZE == 2
     if (dpdf_has_avx2()) {
         dpdf_generated_gru256_exact_avx2(a,b,old,out);
         return;
     }
+#else
+#ifdef DPDF_LAB_GRU256_MODEL8_WIDE
+    if (__builtin_cpu_supports("avx512f")) {
+        if (dpdf_generated_gru256_try_avx512f(a,b,old,out))
+            return;
+    } else
+#endif
+    if (dpdf_has_avx2() && dpdf_generated_gru256_try_avx2(a,b,old,out))
+        return;
+#endif
 #endif
     dpdf_generated_gru256_scalar(a,b,old,out);
 }

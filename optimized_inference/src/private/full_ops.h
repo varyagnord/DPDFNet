@@ -3,11 +3,27 @@
 #include "internal.h"
 typedef void (*dpdf_axpy_fn)(float *, const float *, float, int);
 typedef void (*dpdf_transpose_fn)(const float *, float *, int, int);
+
+#ifdef DPDF_LAB_CONV3
+int dpdf_conv3_avx2(const float *, const float *, const float *, float *,
+                    int, int, int, int, int, int, int, int, int, int, int, int, int);
+#ifdef DPDF_LAB_CONV3_WIDE
+int dpdf_conv3_avx512f(const float *, const float *, const float *, float *,
+                       int, int, int, int, int, int, int, int, int, int, int, int, int);
+#endif
+#endif
 void dpdf_transpose_scalar(const float *, float *, int, int);
 void dpdf_axpy_scalar(float *, const float *, float, int);
 void dpdf_generated_gru256_fused(const float *,const float *,const float *,float *);
 #ifdef DPDF_X86_DISPATCH
 void dpdf_generated_gru256_exact_avx2(const float *,const float *,const float *,float *);
+#ifdef DPDF_LAB_GRU256_MODEL8
+int dpdf_generated_gru256_try_avx2(const float *,const float *,const float *,float *);
+#ifdef DPDF_LAB_GRU256_MODEL8_WIDE
+int dpdf_generated_gru256_try_avx512f(const float *,const float *,const float *,float *);
+#endif
+#endif
+
 void dpdf_axpy_avx2(float *, const float *, float, int);
 void dpdf_transpose_avx2(const float *, float *, int, int);
 int dpdf_conv_row_pair_avx2(const float *,const float *,const float *,float *,

@@ -21,6 +21,9 @@
 #endif
 
 #include "quantize_legacy.inc"
+#ifdef DPDF_MODEL2_K256_STRIPE
+#include "k256_striped.inc"
+#endif
 
 #ifndef DPDF_DISABLE_QAFFINE_ROW
 #ifdef DPDF_QASM64
@@ -338,16 +341,10 @@ void DPDF_QAFFINE_IMPL(const dpdf_qmatrix *q,const float *x,const float *bias,fl
 #endif
 }
 
-/* The bidirectional intra-frequency GRU applies two matrices to exactly the
- * same rows. Quantize once and walk both packed matrices together, retaining
- * the original increasing-K accumulation order for every output. */
-void DPDF_QPAIR_IMPL(const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,const float *x,
-                       const float *bias0,const float *bias1,float *y0,float *y1,int m) {
-    if (q0->k!=q1->k || q0->n!=q1->n || m%4) {
-        DPDF_QAFFINE_IMPL(q0,x,bias0,y0,m); DPDF_QAFFINE_IMPL(q1,x,bias1,y1,m); return;
-    }
-    int8_t activation[48*512]; float scales[48]; int zp[48];
-    const int k=q0->k,n=q0->n;
+#ifdef DPDF_LAB_WIDE_PAIR
+#include "pair_fused_args.h"
+static inline void quantize_pair(const float *x, int8_t *activation, float *scales, int *zp,
+                                 int k, int m) {
 #if DPDF_MODEL_SIZE == 2 || !defined(DPDF_INT8_VNNI)
     if (k==64) {
         #if !defined(DPDF_INT8_VNNI)
@@ -360,6 +357,64 @@ void DPDF_QPAIR_IMPL(const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,const float *
     }
 #else
     for (int r=0;r<m;++r) quantize(x+r*k,activation+r*k,k,scales+r,zp+r);
+#endif
+}
+
+#ifdef DPDF_INT8_VNNI
+#define DPDF_QPAIR192_IMPL dpdf_qpair192_vnni_quant
+#else
+#define DPDF_QPAIR192_IMPL dpdf_qpair192_avx2_quant
+#endif
+void DPDF_QPAIR192_IMPL(const dpdf_qpair192 *pair, const float *x, const float *bias0, const float *bias1,
+                       float *y0, float *y1, int m) {
+    enum { K = 64, N = 192 };
+    int8_t activation[48 * K];
+    float scales[48];
+    int zp[48];
+    quantize_pair(x, activation, scales, zp, K, m);
+    for (int r = 0; r < m; r += 4) {
+        for (int c = 0; c < N; c += 8) {
+            const dpdf_pair_fused_args args = {
+                activation + r * K, pair->weights + c * 2 * K, NULL,
+                pair->sums[0] + c, pair->sums[1] + c, pair->scales[0] + c, pair->scales[1] + c,
+                bias0 + c, bias1 + c, y0 + r * N + c, y1 + r * N + c,
+                N * sizeof(float),
+                {scales[r], scales[r+1], scales[r+2], scales[r+3]},
+                {zp[r], zp[r+1], zp[r+2], zp[r+3]},
+            };
+            dpdf_qaffine4pair64_packed512(&args);
+        }
+    }
+}
+#undef DPDF_QPAIR192_IMPL
+#endif
+
+/* The bidirectional intra-frequency GRU applies two matrices to exactly the
+ * same rows. Quantize once and walk both packed matrices together, retaining
+ * the original increasing-K accumulation order for every output. */
+void DPDF_QPAIR_IMPL(const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,const float *x,
+                       const float *bias0,const float *bias1,float *y0,float *y1,int m) {
+    if (q0->k!=q1->k || q0->n!=q1->n || m%4) {
+        DPDF_QAFFINE_IMPL(q0,x,bias0,y0,m); DPDF_QAFFINE_IMPL(q1,x,bias1,y1,m); return;
+    }
+    int8_t activation[48*512]; float scales[48]; int zp[48];
+    const int k=q0->k,n=q0->n;
+#ifdef DPDF_LAB_WIDE_PAIR
+    quantize_pair(x, activation, scales, zp, k, m);
+#else
+#if DPDF_MODEL_SIZE == 2 || !defined(DPDF_INT8_VNNI)
+    if (k==64) {
+        #if !defined(DPDF_INT8_VNNI)
+        for (int r=0;r<m;r+=4) quantize4_64(x+r*64,activation+r*64,scales+r,zp+r);
+#else
+        for (int r=0;r<m;++r) quantize64(x+r*64,activation+r*64,scales+r,zp+r);
+#endif
+    } else {
+        for (int r=0;r<m;++r) quantize(x+r*k,activation+r*k,k,scales+r,zp+r);
+    }
+#else
+    for (int r=0;r<m;++r) quantize(x+r*k,activation+r*k,k,scales+r,zp+r);
+#endif
 #endif
 #ifdef DPDF_USE_QPAIR_FUSED64
     if (k==64) {
@@ -390,6 +445,23 @@ void DPDF_QPAIR_IMPL(const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,const float *
     }
 }
 
+#if DPDF_MODEL_SIZE == 2
+/* Each 128-bit lane forms four adjacent four-channel dot groups. */
+static inline __attribute__((always_inline)) void cm_pack_k4(
+    int8_t *out, __m256 a, __m256 b, __m256 c, __m256 d)
+{
+    const __m256i ab = _mm256_packs_epi32(_mm256_castps_si256(a), _mm256_castps_si256(b));
+    const __m256i cd = _mm256_packs_epi32(_mm256_castps_si256(c), _mm256_castps_si256(d));
+    const __m256i channels = _mm256_packus_epi16(ab, cd);
+    const __m256i bins = _mm256_setr_epi8(
+        0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15,
+        0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15);
+    const __m256i packed = _mm256_shuffle_epi8(channels, bins);
+    _mm256_storeu_si256((__m256i *)out, _mm256_min_epu8(packed, _mm256_set1_epi8((char)254)));
+}
+
+enum { CMActivationBinStride = 4 };
+#else
 /* Bit transpose used only for quantized integer lanes. */
 #define CM_TRANSPOSE8(A0,A1,A2,A3,A4,A5,A6,A7) do { \
  __m256 b0=_mm256_unpacklo_ps(A0,A1),b1=_mm256_unpackhi_ps(A0,A1); \
@@ -406,6 +478,9 @@ void DPDF_QPAIR_IMPL(const dpdf_qmatrix *q0,const dpdf_qmatrix *q1,const float *
  __m256 p3=_mm256_permute2f128_ps(A3,A7,0x20),p7=_mm256_permute2f128_ps(A3,A7,0x31); \
  A0=p0;A1=p1;A2=p2;A3=p3;A4=p4;A5=p5;A6=p6;A7=p7; \
 } while(0)
+enum { CMActivationBinStride = 64 };
+#endif
+
 static inline __attribute__((always_inline)) void cm_store4(float *y,int rows,int f,int c,__m256 a0,__m256 a1,__m256 a2,__m256 a3) {
  __m256 b0=_mm256_unpacklo_ps(a0,a1),b1=_mm256_unpackhi_ps(a0,a1);
  __m256 b2=_mm256_unpacklo_ps(a2,a3),b3=_mm256_unpackhi_ps(a2,a3);
@@ -451,6 +526,11 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
    __m256 t5=_mm256_castsi256_ps(_mm256_andnot_si256(_mm256_castps_si256(empty),_mm256_cvtps_epi32(_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+(c+5)*rows+f),inv),z))));
    __m256 t6=_mm256_castsi256_ps(_mm256_andnot_si256(_mm256_castps_si256(empty),_mm256_cvtps_epi32(_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+(c+6)*rows+f),inv),z))));
    __m256 t7=_mm256_castsi256_ps(_mm256_andnot_si256(_mm256_castps_si256(empty),_mm256_cvtps_epi32(_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(x+(c+7)*rows+f),inv),z))));
+#if DPDF_MODEL_SIZE == 2
+   int8_t *next = activation + (c / 4) * 32;
+   cm_pack_k4(next, t0, t1, t2, t3);
+   cm_pack_k4(next + 32, t4, t5, t6, t7);
+#else
    CM_TRANSPOSE8(t0,t1,t2,t3,t4,t5,t6,t7);
    {__m256i qi=_mm256_castps_si256(t0);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+0*64+c),p);}
    {__m256i qi=_mm256_castps_si256(t1);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+1*64+c),p);}
@@ -460,6 +540,7 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
    {__m256i qi=_mm256_castps_si256(t5);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+5*64+c),p);}
    {__m256i qi=_mm256_castps_si256(t6);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+6*64+c),p);}
    {__m256i qi=_mm256_castps_si256(t7);__m128i p=_mm_packs_epi32(_mm256_castsi256_si128(qi),_mm256_extracti128_si256(qi,1));p=_mm_packus_epi16(p,p);p=_mm_min_epu8(p,_mm_set1_epi8((char)254));_mm_storel_epi64((__m128i *)(activation+7*64+c),p);}
+#endif
   }
   for(int r=0;r<8;r+=4) for(int c=0;c<64;c+=16) {
    __m256i s0=_mm256_setzero_si256(),s1=s0,s2=s0,s3=s0,t0=s0,t1=s0,t2=s0,t3=s0;
@@ -468,7 +549,11 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
     __m256i w1=_mm256_loadu_si256((const __m256i *)(q->packed+(c+8)*64+j*8));
     /* Bound scratch lifetimes to keep eight integer sums resident.
      * The memory clobber orders activation writes before explicit loads. */
+#if DPDF_MODEL_SIZE == 2
+    const int8_t *a=activation+(j/4)*32+r*4;
+#else
     const int8_t *a=activation+r*64+j;
+#endif
 #ifdef DPDF_INT8_VNNI
     /* Eight resident sums, two weight vectors and one activation scratch.
      * VPDPBUSD preserves the exact bounded integer reduction. */
@@ -476,18 +561,20 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
       "vpbroadcastd 0(%[a]), %%ymm14\n\t"
       "%{vex%} vpdpbusd %[w0], %%ymm14, %[s0]\n\t"
       "%{vex%} vpdpbusd %[w1], %%ymm14, %[t0]\n\t"
-      "vpbroadcastd 64(%[a]), %%ymm14\n\t"
+      "vpbroadcastd %c[row1](%[a]), %%ymm14\n\t"
       "%{vex%} vpdpbusd %[w0], %%ymm14, %[s1]\n\t"
       "%{vex%} vpdpbusd %[w1], %%ymm14, %[t1]\n\t"
-      "vpbroadcastd 128(%[a]), %%ymm14\n\t"
+      "vpbroadcastd %c[row2](%[a]), %%ymm14\n\t"
       "%{vex%} vpdpbusd %[w0], %%ymm14, %[s2]\n\t"
       "%{vex%} vpdpbusd %[w1], %%ymm14, %[t2]\n\t"
-      "vpbroadcastd 192(%[a]), %%ymm14\n\t"
+      "vpbroadcastd %c[row3](%[a]), %%ymm14\n\t"
       "%{vex%} vpdpbusd %[w0], %%ymm14, %[s3]\n\t"
       "%{vex%} vpdpbusd %[w1], %%ymm14, %[t3]\n\t"
       : [s0] "+&x"(s0), [s1] "+&x"(s1), [s2] "+&x"(s2), [s3] "+&x"(s3),
         [t0] "+&x"(t0), [t1] "+&x"(t1), [t2] "+&x"(t2), [t3] "+&x"(t3)
-      : [a] "r"(a), [w0] "x"(w0), [w1] "x"(w1)
+      : [a] "r"(a), [w0] "x"(w0), [w1] "x"(w1),
+        [row1] "i"(CMActivationBinStride), [row2] "i"(2 * CMActivationBinStride),
+        [row3] "i"(3 * CMActivationBinStride)
       : "ymm14","memory");
 #else
     const __m256i ones=_mm256_set1_epi16(1);
@@ -499,21 +586,21 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
       "vpmaddubsw %[w1], %%ymm14, %%ymm15\n\t"
       "vpmaddwd %[one], %%ymm15, %%ymm15\n\t"
       "vpaddd %%ymm15, %[t0], %[t0]\n\t"
-      "vpbroadcastd 64(%[a]), %%ymm14\n\t"
+      "vpbroadcastd %c[row1](%[a]), %%ymm14\n\t"
       "vpmaddubsw %[w0], %%ymm14, %%ymm15\n\t"
       "vpmaddwd %[one], %%ymm15, %%ymm15\n\t"
       "vpaddd %%ymm15, %[s1], %[s1]\n\t"
       "vpmaddubsw %[w1], %%ymm14, %%ymm15\n\t"
       "vpmaddwd %[one], %%ymm15, %%ymm15\n\t"
       "vpaddd %%ymm15, %[t1], %[t1]\n\t"
-      "vpbroadcastd 128(%[a]), %%ymm14\n\t"
+      "vpbroadcastd %c[row2](%[a]), %%ymm14\n\t"
       "vpmaddubsw %[w0], %%ymm14, %%ymm15\n\t"
       "vpmaddwd %[one], %%ymm15, %%ymm15\n\t"
       "vpaddd %%ymm15, %[s2], %[s2]\n\t"
       "vpmaddubsw %[w1], %%ymm14, %%ymm15\n\t"
       "vpmaddwd %[one], %%ymm15, %%ymm15\n\t"
       "vpaddd %%ymm15, %[t2], %[t2]\n\t"
-      "vpbroadcastd 192(%[a]), %%ymm14\n\t"
+      "vpbroadcastd %c[row3](%[a]), %%ymm14\n\t"
       "vpmaddubsw %[w0], %%ymm14, %%ymm15\n\t"
       "vpmaddwd %[one], %%ymm15, %%ymm15\n\t"
       "vpaddd %%ymm15, %[s3], %[s3]\n\t"
@@ -521,7 +608,9 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
       "vpmaddwd %[one], %%ymm15, %%ymm15\n\t"
       "vpaddd %%ymm15, %[t3], %[t3]\n\t"
       : [s0] "+&x"(s0), [s1] "+&x"(s1), [s2] "+&x"(s2), [s3] "+&x"(s3), [t0] "+&x"(t0), [t1] "+&x"(t1), [t2] "+&x"(t2), [t3] "+&x"(t3)
-      : [a] "r"(a),[w0] "x"(w0),[w1] "x"(w1),[one] "x"(ones)
+      : [a] "r"(a),[w0] "x"(w0),[w1] "x"(w1),[one] "x"(ones),
+        [row1] "i"(CMActivationBinStride), [row2] "i"(2 * CMActivationBinStride),
+        [row3] "i"(3 * CMActivationBinStride)
       : "ymm14","ymm15","memory");
 #endif
    }
@@ -547,6 +636,7 @@ static int qaffine_cm64_avx2(const dpdf_qmatrix *q,const float *x,const float *b
  }
  return 1;
 }
+
 #undef CM_TRANSPOSE8
 
 #undef DPDF_DOT4

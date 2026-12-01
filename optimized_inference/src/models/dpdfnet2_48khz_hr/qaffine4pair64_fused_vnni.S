@@ -3,6 +3,8 @@
 /* Linux x86-64 SysV AVX2/FMA, four K64 rows and two eight-column tiles.
  * RDI points to the read-only 128-byte pair_fused_args contract.
  * Increasing-K sums and the separate FP32 scale product are unchanged.
+ * K64 weight sums fit in signed 16 bits. A nonnegative byte zero point
+ * supplies a zero high word, so VPMADDWD computes the exact 32-bit product.
  * Only caller-saved GPR/YMM registers; no stack writes or allocations. */
 .intel_syntax noprefix
 .text
@@ -263,76 +265,64 @@ dpdf_qaffine4pair64_fused_vnni:
     mov r8, QWORD PTR [rdi+72]
     mov r9, QWORD PTR [rdi+80]
     mov r10, QWORD PTR [rdi+88]
-    mov eax, DWORD PTR [rdi+112]
-    neg eax
-    vmovd xmm12, eax
-    vpbroadcastd ymm12, xmm12
+    vpbroadcastd ymm12, DWORD PTR [rdi+112]
     vbroadcastss ymm14, DWORD PTR [rdi+96]
-    vpmulld ymm13, ymm8, ymm12
-    vpaddd ymm0, ymm0, ymm13
+    vpmaddwd ymm13, ymm8, ymm12
+    vpsubd ymm0, ymm0, ymm13
     vcvtdq2ps ymm0, ymm0
     vmulps ymm15, ymm14, ymm10
     vfmadd213ps ymm0, ymm15, YMMWORD PTR [rcx]
     vmovups YMMWORD PTR [r8], ymm0
-    vpmulld ymm13, ymm9, ymm12
-    vpaddd ymm4, ymm4, ymm13
+    vpmaddwd ymm13, ymm9, ymm12
+    vpsubd ymm4, ymm4, ymm13
     vcvtdq2ps ymm4, ymm4
     vmulps ymm15, ymm14, ymm11
     vfmadd213ps ymm4, ymm15, YMMWORD PTR [rdx]
     vmovups YMMWORD PTR [r9], ymm4
     add r8, r10
     add r9, r10
-    mov eax, DWORD PTR [rdi+116]
-    neg eax
-    vmovd xmm12, eax
-    vpbroadcastd ymm12, xmm12
+    vpbroadcastd ymm12, DWORD PTR [rdi+116]
     vbroadcastss ymm14, DWORD PTR [rdi+100]
-    vpmulld ymm13, ymm8, ymm12
-    vpaddd ymm1, ymm1, ymm13
+    vpmaddwd ymm13, ymm8, ymm12
+    vpsubd ymm1, ymm1, ymm13
     vcvtdq2ps ymm1, ymm1
     vmulps ymm15, ymm14, ymm10
     vfmadd213ps ymm1, ymm15, YMMWORD PTR [rcx]
     vmovups YMMWORD PTR [r8], ymm1
-    vpmulld ymm13, ymm9, ymm12
-    vpaddd ymm5, ymm5, ymm13
+    vpmaddwd ymm13, ymm9, ymm12
+    vpsubd ymm5, ymm5, ymm13
     vcvtdq2ps ymm5, ymm5
     vmulps ymm15, ymm14, ymm11
     vfmadd213ps ymm5, ymm15, YMMWORD PTR [rdx]
     vmovups YMMWORD PTR [r9], ymm5
     add r8, r10
     add r9, r10
-    mov eax, DWORD PTR [rdi+120]
-    neg eax
-    vmovd xmm12, eax
-    vpbroadcastd ymm12, xmm12
+    vpbroadcastd ymm12, DWORD PTR [rdi+120]
     vbroadcastss ymm14, DWORD PTR [rdi+104]
-    vpmulld ymm13, ymm8, ymm12
-    vpaddd ymm2, ymm2, ymm13
+    vpmaddwd ymm13, ymm8, ymm12
+    vpsubd ymm2, ymm2, ymm13
     vcvtdq2ps ymm2, ymm2
     vmulps ymm15, ymm14, ymm10
     vfmadd213ps ymm2, ymm15, YMMWORD PTR [rcx]
     vmovups YMMWORD PTR [r8], ymm2
-    vpmulld ymm13, ymm9, ymm12
-    vpaddd ymm6, ymm6, ymm13
+    vpmaddwd ymm13, ymm9, ymm12
+    vpsubd ymm6, ymm6, ymm13
     vcvtdq2ps ymm6, ymm6
     vmulps ymm15, ymm14, ymm11
     vfmadd213ps ymm6, ymm15, YMMWORD PTR [rdx]
     vmovups YMMWORD PTR [r9], ymm6
     add r8, r10
     add r9, r10
-    mov eax, DWORD PTR [rdi+124]
-    neg eax
-    vmovd xmm12, eax
-    vpbroadcastd ymm12, xmm12
+    vpbroadcastd ymm12, DWORD PTR [rdi+124]
     vbroadcastss ymm14, DWORD PTR [rdi+108]
-    vpmulld ymm13, ymm8, ymm12
-    vpaddd ymm3, ymm3, ymm13
+    vpmaddwd ymm13, ymm8, ymm12
+    vpsubd ymm3, ymm3, ymm13
     vcvtdq2ps ymm3, ymm3
     vmulps ymm15, ymm14, ymm10
     vfmadd213ps ymm3, ymm15, YMMWORD PTR [rcx]
     vmovups YMMWORD PTR [r8], ymm3
-    vpmulld ymm13, ymm9, ymm12
-    vpaddd ymm7, ymm7, ymm13
+    vpmaddwd ymm13, ymm9, ymm12
+    vpsubd ymm7, ymm7, ymm13
     vcvtdq2ps ymm7, ymm7
     vmulps ymm15, ymm14, ymm11
     vfmadd213ps ymm7, ymm15, YMMWORD PTR [rdx]

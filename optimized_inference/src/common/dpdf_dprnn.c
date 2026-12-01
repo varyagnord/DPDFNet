@@ -4,6 +4,16 @@
 #include <stdint.h>
 #include <string.h>
 
+/* The middle recurrent matrix exists in both paired and separate layouts. */
+#ifdef DPDF_LAB_WIDE_PAIR
+#define DPDF_INT8_SENTINEL 2
+#else
+#define DPDF_INT8_SENTINEL 0
+#endif
+#ifdef DPDF_HAS_AVX512F_GATES
+#include <xmmintrin.h>
+#endif
+
 struct dpdf_block {
     int freq, tier;
     float eps[2];
@@ -14,6 +24,10 @@ struct dpdf_block {
     uint16_t *w16;
 #ifdef DPDF_X86_DISPATCH
     dpdf_qmatrix *q[8];
+
+#ifdef DPDF_LAB_WIDE_PAIR
+    dpdf_qpair192 *paired_input;
+#endif
 #endif
     void *weight_allocation;
     float *w;
@@ -55,6 +69,10 @@ dpdf_block *dpdf_create(int f, const float *w, size_t count, float e0, float e1,
     b->w16=NULL;
 #ifdef DPDF_X86_DISPATCH
     memset(b->q,0,sizeof(b->q));
+
+#ifdef DPDF_LAB_WIDE_PAIR
+    b->paired_input = NULL;
+#endif
 #endif
     b->freq = f; b->tier = tier; b->eps[0] = e0; b->eps[1] = e1;
     b->affine = dpdf_affine_scalar; b->gates = dpdf_gates_scalar;
@@ -95,7 +113,16 @@ dpdf_block *dpdf_create_int8(int f,const float *w,size_t count,float e0,float e1
 #ifdef DPDF_X86_DISPATCH
     dpdf_block *b=dpdf_create(f,w,count,e0,e1,DPDF_AVX2);
     if (!b) return NULL;
-    for (int i=0;i<8;++i) {
+#ifdef DPDF_HAS_AVX512F_GATES
+    if (__builtin_cpu_supports("avx512f")) b->gates = dpdf_gates_avx512f;
+#endif
+    int first = 0;
+#if defined(DPDF_LAB_WIDE_PAIR) && !defined(DPDF_DISABLE_QAFFINE_PAIR)
+    /* These two fixed K64N192 input matrices are used together at both row counts. */
+    b->paired_input = dpdf_qpair192_create(w + matrix_offset[0], w + matrix_offset[1]);
+    if (b->paired_input) first = 2;
+#endif
+    for (int i=first;i<8;++i) {
         int k=i==4?128:64,n=(i==4 || i==7)?64:192;
         b->q[i]=dpdf_qcreate(w+matrix_offset[i],k,n);
         if (!b->q[i]) { dpdf_destroy(b); return NULL; }
@@ -111,6 +138,10 @@ void dpdf_destroy(dpdf_block *b) {
     if (!b) return;
 #ifdef DPDF_X86_DISPATCH
     for (int i=0;i<8;++i) dpdf_qdestroy(b->q[i]);
+
+#ifdef DPDF_LAB_WIDE_PAIR
+    free(b->paired_input);
+#endif
 #endif
     free(b->w16); free(b->weight_allocation); free(b->allocation);
 }
@@ -120,12 +151,16 @@ size_t dpdf_block_bytes(const dpdf_block *b) {
     if (b->weight_allocation) bytes+=DPDF_WEIGHT_FLOATS*sizeof(float)+31;
 #ifdef DPDF_X86_DISPATCH
     for (int i=0;i<8;++i) bytes+=dpdf_qbytes(b->q[i]);
+
+#ifdef DPDF_LAB_WIDE_PAIR
+    bytes += dpdf_qpair192_bytes(b->paired_input);
+#endif
 #endif
     return bytes;
 }
 const char *dpdf_tier(const dpdf_block *b) {
 #ifdef DPDF_X86_DISPATCH
-    if (b && b->q[0]) return "experimental-int8-w8a8-fp32-state";
+    if (b && b->q[DPDF_INT8_SENTINEL]) return "experimental-int8-w8a8-fp32-state";
 #endif
     return !b ? "invalid" : b->w16 ? "experimental-fp16-weights-fp32-compute" : b->tier == DPDF_AVX2 ? "avx2-fma-fp32" : "scalar-fp32";
 }
@@ -133,7 +168,7 @@ const char *dpdf_tier(const dpdf_block *b) {
 static inline void affine(const dpdf_block *b,const float *x,int offset,const float *bias,
                            float *y,int m,int k,int n) {
 #ifdef DPDF_X86_DISPATCH
-    if (b->q[0]) {
+    if (b->q[DPDF_INT8_SENTINEL]) {
         for (int i=0;i<8;++i) if (offset==matrix_offset[i]) { dpdf_qaffine(b->q[i],x,bias,y,m); return; }
     }
     if (b->w16) { dpdf_affine_fp16(x,b->w16+offset,bias,y,m,k,n); return; }
@@ -179,6 +214,12 @@ int dpdf_process_layout(const dpdf_block *b, const float *input, const float *st
                         float *output, float *state_out, unsigned layout_flags) {
     if (!b || !input || !state || !output || !state_out || layout_flags > 3) return -1;
     const int f = b->freq;
+    dpdf_gates_fn gates = b->gates;
+#ifdef DPDF_HAS_AVX512F_GATES
+    /* Unmasked exceptions must retain the original lane-group trap order. */
+    if (gates == dpdf_gates_avx512f && (_mm_getcsr() & _MM_MASK_MASK) != _MM_MASK_MASK)
+        gates = dpdf_gates_avx2;
+#endif
     float x[48*64], bi[48*128], mid[48*64], a[48*192], hproj[48*192], p[48*64];
     float h[64], step[192];
     const float *bias=b->params,*fib=b->params+768,*nis=fib+64,*nib=nis+64;
@@ -201,24 +242,30 @@ int dpdf_process_layout(const dpdf_block *b, const float *input, const float *st
 #endif
     float *intra[2]={a,hproj};
 #if defined(DPDF_X86_DISPATCH) && !defined(DPDF_DISABLE_QAFFINE_PAIR)
+
+#ifdef DPDF_LAB_WIDE_PAIR
+    if (b->paired_input)
+        dpdf_qpair192_apply(b->paired_input, features, bias, bias + 384, a, hproj, f);
+    else
+#endif
     if (b->q[0]) dpdf_qaffine_pair(b->q[0],b->q[1],features,bias,bias+384,a,hproj,f);
 #endif
     for (int direction = 0; direction < 2; ++direction) {
         memset(h, 0, sizeof(h));
 #if defined(DPDF_X86_DISPATCH) && !defined(DPDF_DISABLE_QAFFINE_PAIR)
-        if (!b->q[0])
+        if (!b->q[DPDF_INT8_SENTINEL])
 #endif
             affine(b, features, direction*64*192, bias+direction*384, intra[direction], f, 64, 192);
         for (int t = 0; t < f; ++t) {
             int r = direction == 0 ? t : f-1-t;
 #ifdef DPDF_X86_DISPATCH
-            if (t==0 && b->q[0]) {
+            if (t==0 && b->q[DPDF_INT8_SENTINEL]) {
                 const float *initial_bias=bias+direction*384+192;
                 for (int c=0;c<192;++c) step[c]=0.0f+initial_bias[c];
             } else
 #endif
                 affine(b, h, 24576+direction*64*192, bias+direction*384+192, step, 1, 64, 192);
-            b->gates(intra[direction]+r*192, step, h, h, 1);
+            gates(intra[direction]+r*192, step, h, h, 1);
             memcpy(bi+r*128+direction*64, h, sizeof(h));
         }
     }
@@ -226,7 +273,7 @@ int dpdf_process_layout(const dpdf_block *b, const float *input, const float *st
     b->norm(mid, p, features, nis, nib, b->eps[0], f);
     affine(b, mid, 58304, tib, a, f, 64, 192);
     affine(b, state, 70592, thb, hproj, f, 64, 192);
-    b->gates(a, hproj, state, state_out, f);
+    gates(a, hproj, state, state_out, f);
     affine(b, state_out, 83264, fob, p, f, 64, 64);
     float *final=(layout_flags & DPDF_OUTPUT_FREQ_MAJOR)?output:x;
     b->norm(final, p, mid, nos, nob, b->eps[1], f);

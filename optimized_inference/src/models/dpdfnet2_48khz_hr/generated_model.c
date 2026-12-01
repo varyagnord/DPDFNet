@@ -5,6 +5,52 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+
+#ifdef DPDF_X86_DISPATCH
+#include <xmmintrin.h>
+/* Pointwise output and its following ReLU have disjoint buffers. */
+static inline __attribute__((target("avx2"))) void relu_weave2(const float *restrict a, const float *restrict b,
+                               float *restrict y, size_t words)
+{
+    for (size_t i = 0; i < words; ++i) {
+        const float x = a[i], z = b[i];
+        y[2*i] = x > 0.0f ? x : 0.0f;
+        y[2*i+1] = z > 0.0f ? z : 0.0f;
+    }
+}
+
+static inline __attribute__((target("avx2"))) void relu_weave3(const float *restrict a, const float *restrict b,
+                               const float *restrict c, float *restrict y, size_t words)
+{
+    for (size_t i = 0; i < words; ++i) {
+        const float x = a[i], z = b[i], v = c[i];
+        y[3*i] = x > 0.0f ? x : 0.0f;
+        y[3*i+1] = z > 0.0f ? z : 0.0f;
+        y[3*i+2] = v > 0.0f ? v : 0.0f;
+    }
+}
+
+static inline int dpdf_try_phasewise_cm64(
+    dpdf_dense *dense, const float *first, const float *second,
+    const float *third, int width, float *phases, float *output)
+{
+    if ((_mm_getcsr() & _MM_MASK_MASK) != _MM_MASK_MASK)
+        return 0;
+    const size_t words = (size_t)width * 64;
+    if (!dpdf_dense_run_cm64(dense,first,phases,width) ||
+        !dpdf_dense_run_cm64(dense,second,phases+words,width))
+        return 0;
+    if (third == NULL) {
+        relu_weave2(phases,phases+words,output,words);
+    } else {
+        if (!dpdf_dense_run_cm64(dense,third,phases+2*words,width))
+            return 0;
+        relu_weave3(phases,phases+words,phases+2*words,output,words);
+    }
+    return 1;
+}
+#endif
+
 struct dpdf_model {
     float *weights, *arena;
     void *weight_allocation;
@@ -156,8 +202,8 @@ m->dense[81]=dpdf_dense_create((w+92496)+12288,(w+603688),64,16,(mask&2)?precisi
 m->dense[82]=dpdf_dense_create((w+92496)+13312,(w+603688),64,16,(mask&2)?precision:0,0); if (!m->dense[82]) { dpdf_model_destroy(m);return NULL; }
 m->dense[83]=dpdf_dense_create((w+92496)+14336,(w+603688),64,16,(mask&2)?precision:0,0); if (!m->dense[83]) { dpdf_model_destroy(m);return NULL; }
 m->dense[84]=dpdf_dense_create((w+92496)+15360,(w+603688),64,16,(mask&2)?precision:0,0); if (!m->dense[84]) { dpdf_model_destroy(m);return NULL; }
-m->dense[85]=dpdf_dense_create((w+603704),(w+109136),256,768,(mask&1)?precision:0,64); if (!m->dense[85]) { dpdf_model_destroy(m);return NULL; }
-m->dense[86]=dpdf_dense_create((w+800312),(w+109904),256,768,(mask&1)?precision:0,64); if (!m->dense[86]) { dpdf_model_destroy(m);return NULL; }
+m->dense[85]=dpdf_dense_create_gru256((w+603704),(w+109136),(mask&1)?precision:0); if (!m->dense[85]) { dpdf_model_destroy(m);return NULL; }
+m->dense[86]=dpdf_dense_create_gru256((w+800312),(w+109904),(mask&1)?precision:0); if (!m->dense[86]) { dpdf_model_destroy(m);return NULL; }
 m->dense[87]=dpdf_dense_create((w+110672),(w+996920),16,32,(mask&2)?precision:0,0); if (!m->dense[87]) { dpdf_model_destroy(m);return NULL; }
 m->dense[88]=dpdf_dense_create((w+110672)+512,(w+996920),16,32,(mask&2)?precision:0,0); if (!m->dense[88]) { dpdf_model_destroy(m);return NULL; }
 m->dense[89]=dpdf_dense_create((w+110672)+1024,(w+996920),16,32,(mask&2)?precision:0,0); if (!m->dense[89]) { dpdf_model_destroy(m);return NULL; }
@@ -190,10 +236,10 @@ m->dense[115]=dpdf_dense_create((w+119376)+6144,(w+996952),32,16,(mask&2)?precis
 m->dense[116]=dpdf_dense_create((w+119376)+6656,(w+996952),32,16,(mask&2)?precision:0,0); if (!m->dense[116]) { dpdf_model_destroy(m);return NULL; }
 m->dense[117]=dpdf_dense_create((w+119376)+7168,(w+996952),32,16,(mask&2)?precision:0,0); if (!m->dense[117]) { dpdf_model_destroy(m);return NULL; }
 m->dense[118]=dpdf_dense_create((w+119376)+7680,(w+996952),32,16,(mask&2)?precision:0,0); if (!m->dense[118]) { dpdf_model_destroy(m);return NULL; }
-m->dense[119]=dpdf_dense_create((w+996968),(w+127824),256,768,(mask&1)?precision:0,64); if (!m->dense[119]) { dpdf_model_destroy(m);return NULL; }
-m->dense[120]=dpdf_dense_create((w+1193576),(w+128592),256,768,(mask&1)?precision:0,64); if (!m->dense[120]) { dpdf_model_destroy(m);return NULL; }
-m->dense[121]=dpdf_dense_create((w+1390184),(w+129360),256,768,(mask&1)?precision:0,64); if (!m->dense[121]) { dpdf_model_destroy(m);return NULL; }
-m->dense[122]=dpdf_dense_create((w+1586792),(w+130128),256,768,(mask&1)?precision:0,64); if (!m->dense[122]) { dpdf_model_destroy(m);return NULL; }
+m->dense[119]=dpdf_dense_create_gru256((w+996968),(w+127824),(mask&1)?precision:0); if (!m->dense[119]) { dpdf_model_destroy(m);return NULL; }
+m->dense[120]=dpdf_dense_create_gru256((w+1193576),(w+128592),(mask&1)?precision:0); if (!m->dense[120]) { dpdf_model_destroy(m);return NULL; }
+m->dense[121]=dpdf_dense_create_gru256((w+1390184),(w+129360),(mask&1)?precision:0); if (!m->dense[121]) { dpdf_model_destroy(m);return NULL; }
+m->dense[122]=dpdf_dense_create_gru256((w+1586792),(w+130128),(mask&1)?precision:0); if (!m->dense[122]) { dpdf_model_destroy(m);return NULL; }
 m->dense[123]=dpdf_dense_create((w+130896),(w+1783400),16,32,(mask&2)?precision:0,0); if (!m->dense[123]) { dpdf_model_destroy(m);return NULL; }
 m->dense[124]=dpdf_dense_create((w+130896)+512,(w+1783400),16,32,(mask&2)?precision:0,0); if (!m->dense[124]) { dpdf_model_destroy(m);return NULL; }
 m->dense[125]=dpdf_dense_create((w+130896)+1024,(w+1783400),16,32,(mask&2)?precision:0,0); if (!m->dense[125]) { dpdf_model_destroy(m);return NULL; }
@@ -253,10 +299,10 @@ m->dense[178]=dpdf_dense_create((w+186064)+8192,(w+1795800),64,32,(mask&2)?preci
 m->dense[179]=dpdf_dense_create((w+186064)+10240,(w+1795800),64,32,(mask&2)?precision:0,0); if (!m->dense[179]) { dpdf_model_destroy(m);return NULL; }
 m->dense[180]=dpdf_dense_create((w+186064)+12288,(w+1795800),64,32,(mask&2)?precision:0,0); if (!m->dense[180]) { dpdf_model_destroy(m);return NULL; }
 m->dense[181]=dpdf_dense_create((w+186064)+14336,(w+1795800),64,32,(mask&2)?precision:0,0); if (!m->dense[181]) { dpdf_model_destroy(m);return NULL; }
-m->dense[182]=dpdf_dense_create((w+1795832),(w+202704),256,768,(mask&1)?precision:0,64); if (!m->dense[182]) { dpdf_model_destroy(m);return NULL; }
-m->dense[183]=dpdf_dense_create((w+1992440),(w+203472),256,768,(mask&1)?precision:0,64); if (!m->dense[183]) { dpdf_model_destroy(m);return NULL; }
-m->dense[184]=dpdf_dense_create((w+2189048),(w+204240),256,768,(mask&1)?precision:0,64); if (!m->dense[184]) { dpdf_model_destroy(m);return NULL; }
-m->dense[185]=dpdf_dense_create((w+2385656),(w+205008),256,768,(mask&1)?precision:0,64); if (!m->dense[185]) { dpdf_model_destroy(m);return NULL; }
+m->dense[182]=dpdf_dense_create_gru256((w+1795832),(w+202704),(mask&1)?precision:0); if (!m->dense[182]) { dpdf_model_destroy(m);return NULL; }
+m->dense[183]=dpdf_dense_create_gru256((w+1992440),(w+203472),(mask&1)?precision:0); if (!m->dense[183]) { dpdf_model_destroy(m);return NULL; }
+m->dense[184]=dpdf_dense_create_gru256((w+2189048),(w+204240),(mask&1)?precision:0); if (!m->dense[184]) { dpdf_model_destroy(m);return NULL; }
+m->dense[185]=dpdf_dense_create_gru256((w+2385656),(w+205008),(mask&1)?precision:0); if (!m->dense[185]) { dpdf_model_destroy(m);return NULL; }
 m->dense[186]=dpdf_dense_create((w+205776),(w+2582264),32,16,(mask&2)?precision:0,0); if (!m->dense[186]) { dpdf_model_destroy(m);return NULL; }
 m->dense[187]=dpdf_dense_create((w+205776)+512,(w+2582264),32,16,(mask&2)?precision:0,0); if (!m->dense[187]) { dpdf_model_destroy(m);return NULL; }
 m->dense[188]=dpdf_dense_create((w+205776)+1024,(w+2582264),32,16,(mask&2)?precision:0,0); if (!m->dense[188]) { dpdf_model_destroy(m);return NULL; }
@@ -401,10 +447,10 @@ for (int b=0;b<1;++b) memcpy((m->arena+3440)+b*1443+0,((state_in+577)+481)+b*962
 for (int b=0;b<1;++b) memcpy((m->arena+3440)+b*1443+962,(m->arena+1760)+b*481,481*sizeof(float));
 /* 42: Slice /model/enc/erb_conv0_buffer/Slice_2 */
 /* 43: Transpose /model/enc/erb_conv0_buffer/Transpose_1 */
-for (int t2=0;t2<3;++t2) memcpy((m->arena+4896)+(t2*481),((m->arena+3440)+0)+(t2*481),481*sizeof(float));
 /* 44: Reshape /model/enc/erb_conv0_buffer/Reshape_1 */
 /* 45: Slice /model/enc/Slice */
-for (int i=0;i<1440;++i) (m->arena+6352)[i]=(m->arena+4896)[(0+0*1)*1443+(0+0*1)*1443+(0+((i/480)%3)*1)*481+(0+((i/1)%480)*1)*1];
+for (int channel=0;channel<3;++channel)
+    memcpy(m->arena+6352+channel*480,m->arena+3440+channel*481,480*sizeof(float));
 /* 46: Conv /model/enc/erb_conv0/erb_conv0.1/Conv */
 dpdf_convop_run(m->conv[0],(m->arena+6352),(m->arena+7792));
 /* 47: Relu /model/enc/erb_conv0/erb_conv0.3/Relu */
@@ -603,15 +649,25 @@ for (int i=0;i<2560;++i) { float value=(m->arena+22816)[i]+(m->weights+2576)[i];
 /* 189: Transpose /model/erb_dec/Transpose */
 for (int t1=0;t1<64;++t1) for (int t3=0;t3<40;++t3) (m->arena+25376)[t1*40+t3*1]=(m->arena+22816)[t1*1+t3*64];
 /* 190: Conv /model/erb_dec/conv3p/conv3p.0/Conv */
+#ifdef DPDF_LAB_SKIP_FUSION
+if (!dpdf_convop_run_skip_relu_add(m->conv[7],m->arena+74352,
+                                  m->arena+25376,m->arena+22816)) {
+#endif
 dpdf_convop_run(m->conv[7],(m->arena+74352),(m->arena+22816));
 /* 191: Relu /model/erb_dec/conv3p/conv3p.2/Relu */
 for (int i=0;i<2560;++i) (m->arena+74352)[i]=((m->arena+22816)[i]>0?(m->arena+22816)[i]:0.0f);
 /* 192: Add /model/erb_dec/Add */
 for (int i=0;i<2560;++i) (m->arena+22816)[i]=(m->arena+74352)[i]+(m->arena+25376)[i];
+#ifdef DPDF_LAB_SKIP_FUSION
+}
+#endif
 /* 193: Conv /model/erb_dec/convt3/convt3.0/convs.0/Conv */
 dpdf_convop_run(m->conv[8],(m->arena+22816),(m->arena+74352));
 /* 194: Conv /model/erb_dec/convt3/convt3.0/convs.1/Conv */
 dpdf_convop_run(m->conv[9],(m->arena+22816),(m->arena+25376));
+#ifdef DPDF_X86_DISPATCH
+if (!dpdf_try_phasewise_cm64(m->dense[171], m->arena + 74352, m->arena + 25376, NULL, 40, m->arena + 79984, m->arena + 22816)) {
+#endif
 /* 195: Concat /model/erb_dec/convt3/convt3.0/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+79984)+b*5120+0,(m->arena+74352)+b*2560,2560*sizeof(float));
 for (int b=0;b<1;++b) memcpy((m->arena+79984)+b*5120+2560,(m->arena+25376)+b*2560,2560*sizeof(float));
@@ -627,16 +683,29 @@ m->transpose((m->arena+91760),(m->arena+79984),80,64);
 }
 /* 200: Relu /model/erb_dec/convt3/convt3.3/Relu */
 for (int i=0;i<5120;++i) (m->arena+22816)[i]=((m->arena+79984)[i]>0?(m->arena+79984)[i]:0.0f);
+#ifdef DPDF_X86_DISPATCH
+}
+#endif
 /* 201: Conv /model/erb_dec/conv2p/conv2p.0/Conv */
+#ifdef DPDF_LAB_SKIP_FUSION
+if (!dpdf_convop_run_skip_relu_add(m->conv[10],m->arena+69232,
+                                  m->arena+22816,m->arena+79984)) {
+#endif
 dpdf_convop_run(m->conv[10],(m->arena+69232),(m->arena+79984));
 /* 202: Relu /model/erb_dec/conv2p/conv2p.2/Relu */
 for (int i=0;i<5120;++i) (m->arena+69232)[i]=((m->arena+79984)[i]>0?(m->arena+79984)[i]:0.0f);
 /* 203: Add /model/erb_dec/Add_1 */
 for (int i=0;i<5120;++i) (m->arena+79984)[i]=(m->arena+69232)[i]+(m->arena+22816)[i];
+#ifdef DPDF_LAB_SKIP_FUSION
+}
+#endif
 /* 204: Conv /model/erb_dec/convt2/convt2.0/convs.0/Conv */
 dpdf_convop_run(m->conv[11],(m->arena+79984),(m->arena+22816));
 /* 205: Conv /model/erb_dec/convt2/convt2.0/convs.1/Conv */
 dpdf_convop_run(m->conv[12],(m->arena+79984),(m->arena+69232));
+#ifdef DPDF_X86_DISPATCH
+if (!dpdf_try_phasewise_cm64(m->dense[172], m->arena + 22816, m->arena + 69232, NULL, 80, m->arena + 79984, m->arena + 90224)) {
+#endif
 /* 206: Concat /model/erb_dec/convt2/convt2.0/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+79984)+b*10240+0,(m->arena+22816)+b*5120,5120*sizeof(float));
 for (int b=0;b<1;++b) memcpy((m->arena+79984)+b*10240+5120,(m->arena+69232)+b*5120,5120*sizeof(float));
@@ -652,18 +721,31 @@ m->transpose((m->arena+117360),(m->arena+79984),160,64);
 }
 /* 211: Relu /model/erb_dec/convt2/convt2.3/Relu */
 for (int i=0;i<10240;++i) (m->arena+90224)[i]=((m->arena+79984)[i]>0?(m->arena+79984)[i]:0.0f);
+#ifdef DPDF_X86_DISPATCH
+}
+#endif
 /* 212: Conv /model/erb_dec/conv1p/conv1p.0/Conv */
+#ifdef DPDF_LAB_SKIP_FUSION
+if (!dpdf_convop_run_skip_relu_add(m->conv[13],m->arena+4896,
+                                  m->arena+90224,m->arena+79984)) {
+#endif
 dpdf_convop_run(m->conv[13],(m->arena+4896),(m->arena+79984));
 /* 213: Relu /model/erb_dec/conv1p/conv1p.2/Relu */
 for (int i=0;i<10240;++i) (m->arena+4896)[i]=((m->arena+79984)[i]>0?(m->arena+79984)[i]:0.0f);
 /* 214: Add /model/erb_dec/Add_2 */
 for (int i=0;i<10240;++i) (m->arena+79984)[i]=(m->arena+4896)[i]+(m->arena+90224)[i];
+#ifdef DPDF_LAB_SKIP_FUSION
+}
+#endif
 /* 215: Conv /model/erb_dec/convt1/convt1.0/convs.0/Conv */
 dpdf_convop_run(m->conv[14],(m->arena+79984),(m->arena+4896));
 /* 216: Conv /model/erb_dec/convt1/convt1.0/convs.1/Conv */
 dpdf_convop_run(m->conv[15],(m->arena+79984),(m->arena+90224));
 /* 217: Conv /model/erb_dec/convt1/convt1.0/convs.2/Conv */
 dpdf_convop_run(m->conv[16],(m->arena+79984),(m->arena+100464));
+#ifdef DPDF_X86_DISPATCH
+if (!dpdf_try_phasewise_cm64(m->dense[173], m->arena + 4896, m->arena + 90224, m->arena + 100464, 160, m->arena + 110704, m->arena + 79984)) {
+#endif
 /* 218: Concat /model/erb_dec/convt1/convt1.0/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+127600)+b*30720+0,(m->arena+4896)+b*10240,10240*sizeof(float));
 for (int b=0;b<1;++b) memcpy((m->arena+127600)+b*30720+10240,(m->arena+90224)+b*10240,10240*sizeof(float));
@@ -680,12 +762,22 @@ m->transpose((m->arena+189040),(m->arena+110704),480,64);
 }
 /* 223: Relu /model/erb_dec/convt1/convt1.3/Relu */
 for (int i=0;i<30720;++i) (m->arena+79984)[i]=((m->arena+110704)[i]>0?(m->arena+110704)[i]:0.0f);
+#ifdef DPDF_X86_DISPATCH
+}
+#endif
 /* 224: Conv /model/erb_dec/conv0p/conv0p.0/Conv */
+#ifdef DPDF_LAB_SKIP_FUSION
+if (!dpdf_convop_run_skip_relu_add(m->conv[17],m->arena+38512,
+                                  m->arena+79984,m->arena+110704)) {
+#endif
 dpdf_convop_run(m->conv[17],(m->arena+38512),(m->arena+110704));
 /* 225: Relu /model/erb_dec/conv0p/conv0p.2/Relu */
 for (int i=0;i<30720;++i) (m->arena+38432)[i]=((m->arena+110704)[i]>0?(m->arena+110704)[i]:0.0f);
 /* 226: Add /model/erb_dec/Add_3 */
 for (int i=0;i<30720;++i) (m->arena+110704)[i]=(m->arena+38432)[i]+(m->arena+79984)[i];
+#ifdef DPDF_LAB_SKIP_FUSION
+}
+#endif
 /* 227: Conv /model/erb_dec/conv0_out/conv0_out.0/Conv */
 dpdf_convop_run(m->conv[18],(m->arena+110704),(m->arena+17696));
 /* 228: Sigmoid /model/erb_dec/conv0_out/conv0_out.2/Sigmoid */
@@ -736,11 +828,27 @@ for (int t2=0;t2<64;++t2) memcpy((m->arena+22816)+(t2*96),(m->arena+28960)+(t2*9
 /* 278: Reshape /model/df_dec/df_convp_buffer/Reshape */
 /* 279: Slice /model/df_dec/df_convp_buffer/Slice_1 */
 /* 280: Concat /model/df_dec/df_convp_buffer/Concat */
-for (int b=0;b<1;++b) memcpy((m->arena+38432)+b*30720+0,((state_in+15140)+6144)+b*24576,24576*sizeof(float));
-for (int b=0;b<1;++b) memcpy((m->arena+38432)+b*30720+24576,(m->arena+22816)+b*6144,6144*sizeof(float));
+float *temporal_history = m->arena + 38432;
+#ifdef DPDF_X86_DISPATCH
+const uintptr_t history_in = (uintptr_t)state_in, history_out = (uintptr_t)state_out;
+const uintptr_t history_distance = history_in <= history_out ? history_out-history_in : history_in-history_out;
+if ((_mm_getcsr() & _MM_MASK_MASK) == _MM_MASK_MASK &&
+    (history_in == history_out || history_distance >= 56436 * sizeof(float)))
+    temporal_history = state_out + 15140;
+#endif
+/* Publish the chronological span in its final owner before the read-only consumer. */
+if (temporal_history == state_in + 15140)
+    memmove(temporal_history, state_in + 15140 + 6144, 24576 * sizeof(float));
+else
+    memcpy(temporal_history, state_in + 15140 + 6144, 24576 * sizeof(float));
+memcpy(temporal_history + 24576, m->arena + 22816, 6144 * sizeof(float));
 /* 281: Slice /model/df_dec/df_convp_buffer/Slice_2 */
 /* 282: Transpose /model/df_dec/df_convp_buffer/Transpose_1 */
-for (int t1=0;t1<64;++t1) for (int t2=0;t2<5;++t2) memcpy((m->arena+79984)+(t1*480+t2*96),((m->arena+38432)+0)+(t1*96+t2*6144),96*sizeof(float));
+#ifdef DPDF_LAB_DF_TEMPORAL
+if (!dpdf_convop_run_temporal(m->conv[19], m->conv[20], temporal_history,
+                              m->arena+17952, m->arena+2144)) {
+#endif
+for (int t1=0;t1<64;++t1) for (int t2=0;t2<5;++t2) memcpy((m->arena+79984)+(t1*480+t2*96),temporal_history+(t1*96+t2*6144),96*sizeof(float));
 /* 283: Reshape /model/df_dec/df_convp_buffer/Reshape_1 */
 /* 284: Slice /model/df_dec/df_convp/df_convp.1/Slice */
 /* 285: Slice /model/df_dec/df_convp/df_convp.1/Slice_1 */
@@ -748,6 +856,9 @@ for (int t1=0;t1<64;++t1) for (int t2=0;t2<5;++t2) memcpy((m->arena+79984)+(t1*4
 dpdf_convop_run(m->conv[19],((m->arena+79984)+0),(m->arena+17952));
 /* 287: Conv /model/df_dec/df_convp/df_convp.1/convs.1/Conv */
 dpdf_convop_run(m->conv[20],((m->arena+79984)+15360),(m->arena+2144));
+#ifdef DPDF_LAB_DF_TEMPORAL
+}
+#endif
 /* 288: Concat /model/df_dec/df_convp/df_convp.1/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+69152)+b*960+0,(m->arena+17952)+b*480,480*sizeof(float));
 for (int b=0;b<1;++b) memcpy((m->arena+69152)+b*960+480,(m->arena+2144)+b*480,480*sizeof(float));
@@ -776,16 +887,15 @@ for (int i=0;i<960;++i) (m->arena+71072)[i]=(m->arena+69152)[i]+(m->arena+70112)
 /* 302: Reshape /model/df_out_transform/Reshape */
 /* 303: Unsqueeze /model/mask/Unsqueeze */
 /* 304: Transpose /model/mask/spec_buffer/Transpose */
-for (int t3=0;t3<481;++t3) memcpy((m->arena+69152)+(t3*2),(m->arena+0)+(t3*2),2*sizeof(float));
 /* 305: Slice /model/mask/spec_buffer/Slice */
 /* 306: Reshape /model/mask/spec_buffer/Reshape */
 /* 307: Slice /model/mask/spec_buffer/Slice_1 */
 /* 308: Concat /model/mask/spec_buffer/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+72032)+b*2886+0,((state_in+45860)+962)+b*1924,1924*sizeof(float));
-for (int b=0;b<1;++b) memcpy((m->arena+72032)+b*2886+1924,(m->arena+69152)+b*962,962*sizeof(float));
+memcpy(m->arena+72032+1924,m->arena,962*sizeof(float));
 /* 309: Slice /model/mask/spec_buffer/Slice_2 */
 /* 310: Transpose /model/mask/spec_buffer/Transpose_1 */
-for (int t3=0;t3<481;++t3) memcpy((m->arena+0)+(t3*2),((m->arena+72032)+0)+(t3*2),2*sizeof(float));
+memcpy(m->arena,m->arena+72032,962*sizeof(float));
 /* 311: Reshape /model/mask/spec_buffer/Reshape_1 */
 /* 312: Mul /model/mask/Mul */
 for (int i=0;i<962;++i) (m->arena+69152)[i]=(m->arena+0)[i]*(m->arena+18656)[((i/2)%481)*1];
@@ -800,21 +910,21 @@ for (int b=0;b<1;++b) memcpy((m->arena+4896)+b*2880+1920,(m->arena+0)+b*960,960*
 /* 318: Slice /model/df_op/coefs_buffer/Slice_2 */
 /* 319: Reshape /model/df_op/coefs_buffer/Reshape_1 */
 /* 320: Transpose /model/df_op/Transpose */
-for (int t2=0;t2<5;++t2) for (int t3=0;t3<96;++t3) memcpy((m->arena+0)+(t2*192+t3*2),((m->arena+4896)+0)+(t2*192+t3*2),2*sizeof(float));
+memcpy(m->arena+0,m->arena+4896,960*sizeof(float));
 /* 321: Transpose /model/df_op/spec_buffer/Transpose */
-for (int t3=0;t3<481;++t3) memcpy((m->arena+17952)+(t3*2),(m->arena+69152)+(t3*2),2*sizeof(float));
 /* 322: Slice /model/df_op/spec_buffer/Slice */
 /* 323: Reshape /model/df_op/spec_buffer/Reshape */
 /* 324: Slice /model/df_op/spec_buffer/Slice_1 */
 /* 325: Concat /model/df_op/spec_buffer/Concat */
 for (int b=0;b<1;++b) memcpy((m->arena+7776)+b*4810+0,((state_in+51626)+962)+b*3848,3848*sizeof(float));
-for (int b=0;b<1;++b) memcpy((m->arena+7776)+b*4810+3848,(m->arena+17952)+b*962,962*sizeof(float));
+memcpy(m->arena+7776+3848,m->arena+69152,962*sizeof(float));
 /* 326: Slice /model/df_op/spec_buffer/Slice_2 */
 /* 327: Transpose /model/df_op/spec_buffer/Transpose_1 */
-for (int t2=0;t2<5;++t2) for (int t3=0;t3<481;++t3) memcpy((m->arena+22816)+(t2*962+t3*2),((m->arena+7776)+0)+(t2*962+t3*2),2*sizeof(float));
 /* 328: Reshape /model/df_op/spec_buffer/Reshape_1 */
 /* 329: Slice /model/df_op/Slice */
-for (int i=0;i<960;++i) (m->arena+17952)[i]=(m->arena+22816)[(0+0*1)*4810+(0+0*1)*4810+(0+((i/192)%5)*1)*962+(0+((i/2)%96)*1)*2+(0+((i/1)%2)*1)*1];
+/* Read the live bin range directly from the canonical history. */
+for (int tap=0;tap<5;++tap)
+    memcpy(m->arena+17952+tap*192,m->arena+7776+tap*962,192*sizeof(float));
 /* 330: Gather /model/df_op/Gather */
 for (int b=0;b<480;++b) memcpy((m->arena+18912)+b*1,(m->arena+17952)+(b*2+0)*1,1*sizeof(float));
 /* 331: Gather /model/df_op/Gather_1 */
@@ -852,7 +962,7 @@ for (int b=0;b<96;++b) memcpy((m->arena+2720)+b*2+1,(m->arena+1232)+b*1,1*sizeof
 /* 348: Slice  */
 /* 349: Concat /model/df_op/Concat_1 */
 for (int b=0;b<1;++b) memcpy((m->arena+0)+b*962+0,(m->arena+2720)+b*192,192*sizeof(float));
-for (int b=0;b<1;++b) memcpy((m->arena+0)+b*962+192,((m->arena+22816)+2116)+b*770,770*sizeof(float));
+memcpy(m->arena+192,m->arena+7776+2116,770*sizeof(float));
 /* 350: Squeeze /model/Squeeze */
 /* 352: Mul /Mul_1 */
 /*  same FP32 product, direct external spectrum handoff. */
@@ -872,7 +982,8 @@ memcpy(state_out+14116,(m->arena+38176),256*sizeof(float));
 memcpy(state_out+14372,(m->arena+20000),256*sizeof(float));
 memcpy(state_out+14628,(m->arena+17696),256*sizeof(float));
 memcpy(state_out+14884,(m->arena+19408),256*sizeof(float));
-memcpy(state_out+15140,(m->arena+38432),30720*sizeof(float));
+if (temporal_history != state_out + 15140)
+    memcpy(state_out + 15140, temporal_history, 30720 * sizeof(float));
 memcpy(state_out+45860,(m->arena+72032),2886*sizeof(float));
 memcpy(state_out+48746,(m->arena+4896),2880*sizeof(float));
 memcpy(state_out+51626,(m->arena+7776),4810*sizeof(float));

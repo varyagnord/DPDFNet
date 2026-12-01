@@ -287,12 +287,38 @@ static __attribute__((noinline)) void depthwise_stride3(const float *x,const flo
     }
 }
 
+#ifdef DPDF_LAB_DEPTHWISE_SHARED
+#include "depthwise_nan_guard.h"
+void dpdf_depthwise_taps_shared(const float *,const float *,const float *,float *,int,int,int,int,int);
+#ifdef DPDF_LAB_DEPTHWISE_WIDE
+void dpdf_depthwise_taps_wide(const float *,const float *,const float *,float *,int,int,int,int,int);
+#endif
+#endif
 int dpdf_depthwise_stride_avx2(const float *x,const float *w,const float *bias,float *y,
         int ci,int hi,int wi,int co,int ho,int wo,int kh,int kw,
         int sh,int sw,int ph,int pw,int group) {
     if (ci<=0 || group<=0 || hi!=1 || ho!=1 || kh!=1 || kw!=3 || sh!=1 || ph!=0 || pw!=1 ||
         group!=ci || co%group || (sw!=2 && sw!=3) || wi<8 ||
         wo!=(wi+2*pw-kw)/sw+1) return 0;
+#ifdef DPDF_LAB_DEPTHWISE_SHARED
+    const unsigned csr = _mm_getcsr();
+    const size_t output_count = (size_t)co * wo;
+    if (co > 0 && (csr & _MM_MASK_MASK) == _MM_MASK_MASK &&
+        depthwise_disjoint(y, output_count, x, (size_t)ci * wi) &&
+        depthwise_disjoint(y, output_count, w, (size_t)co * 3) &&
+        (!bias || depthwise_disjoint(y, output_count, bias, (size_t)co))) {
+#ifdef DPDF_LAB_DEPTHWISE_WIDE
+        if (__builtin_cpu_supports("avx512f"))
+            dpdf_depthwise_taps_wide(x,w,bias,y,ci,wi,co,wo,sw);
+        else
+#endif
+            dpdf_depthwise_taps_shared(x,w,bias,y,ci,wi,co,wo,sw);
+        if (!depthwise_has_nan(y, output_count))
+            return 1;
+        /* Replay the original NaN payload order and its exact sticky flags. */
+        _mm_setcsr(csr);
+    }
+#endif
     if(sw==3){depthwise_stride3(x,w,bias,y,ci,wi,co,wo);return 1;}
     const __m256i offsets=_mm256_setr_epi32(0,sw,2*sw,3*sw,4*sw,5*sw,6*sw,7*sw);
     int last=(wi+pw-kw)/sw+1;
@@ -414,6 +440,11 @@ void dpdf_affine_avx2(const float *x, const float *w, const float *bias,
  * evaluated by FMA. No external approximation code. Clamp affects only
  * saturated sigmoid/tanh tails. Activations are FP32 approximations, not
  * bit-identical libm functions; their error is explicitly tested. */
+#if DPDF_MODEL_SIZE == 8
+/* The clamped argument rounds to nf in [-126, 126]. Adding the FP32
+ * value with bits 0x4b40007f is exact and encodes nf + 127 in its
+ * low bits. The original min/max operations retain NaN exceptions. */
+#endif
 static inline __m256 exp8(__m256 x) {
     x=_mm256_max_ps(_mm256_set1_ps(-87.0f),_mm256_min_ps(_mm256_set1_ps(87.0f),x));
     __m256 nf=_mm256_round_ps(_mm256_mul_ps(x,_mm256_set1_ps(1.4426950408889634f)),
@@ -426,7 +457,11 @@ static inline __m256 exp8(__m256 x) {
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.fffd0a0000000p-2f));
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.0000000000000p+0f));
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.0000020000000p+0f));
+#if DPDF_MODEL_SIZE == 8
+    __m256i e=_mm256_slli_epi32(_mm256_castps_si256(_mm256_add_ps(nf, _mm256_set1_ps(12583039.0f))),23);
+#else
     __m256i e=_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(nf),_mm256_set1_epi32(127)),23);
+#endif
     return _mm256_mul_ps(p,_mm256_castsi256_ps(e));
 }
 static inline __m256 exp8_nonpositive(__m256 x) {
@@ -441,7 +476,11 @@ static inline __m256 exp8_nonpositive(__m256 x) {
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.fffd0a0000000p-2f));
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.0000000000000p+0f));
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.0000020000000p+0f));
+#if DPDF_MODEL_SIZE == 8
+    __m256i e=_mm256_slli_epi32(_mm256_castps_si256(_mm256_add_ps(nf, _mm256_set1_ps(12583039.0f))),23);
+#else
     __m256i e=_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(nf),_mm256_set1_epi32(127)),23);
+#endif
     return _mm256_mul_ps(p,_mm256_castsi256_ps(e));
 }
 static inline __m256 sigmoid8(__m256 x) {
@@ -453,17 +492,48 @@ static inline __m256 tanh8(__m256 x) {
     __m256 e=exp8_nonpositive(_mm256_mul_ps(_mm256_set1_ps(-2),absolute));
     return _mm256_xor_ps(sign,_mm256_div_ps(_mm256_sub_ps(_mm256_set1_ps(1),e),_mm256_add_ps(_mm256_set1_ps(1),e)));
 }
+#if DPDF_MODEL_SIZE == 8
+
+/* Preserve original dual-NaN precedence under register reallocation. */
+static inline __m256 ordered_sum(const float *a, const float *b)
+{
+    const __m256 left = _mm256_loadu_ps(a);
+    const __m256 right = _mm256_loadu_ps(b);
+    __m256 sum;
+    __asm__("vaddps {%[right],%[left],%[sum]|%[sum],%[left],%[right]}"
+            : [sum] "=x" (sum) : [left] "x" (left), [right] "xm" (right));
+    return sum;
+}
+
+static inline __m256 ordered_fma(__m256 first, __m256 second, __m256 third)
+{
+    __asm__("vfmadd132ps {%[second],%[third],%[first]|%[first],%[third],%[second]}"
+            : [first] "+x" (first) : [second] "xm" (second), [third] "x" (third));
+    return first;
+}
+
+#endif
 void dpdf_gates_avx2(const float *a, const float *b, const float *old, float *out, int rows) {
     for (int r=0; r<rows; ++r) {
         float resets[64],updates[64];
         for (int c=0; c<64; c+=8) {
+#if DPDF_MODEL_SIZE == 8
+            _mm256_storeu_ps(resets+c,sigmoid8(ordered_sum(a+r*192+c, b+r*192+c)));
+            _mm256_storeu_ps(updates+c,sigmoid8(ordered_sum(a+r*192+64+c, b+r*192+64+c)));
+#else
             _mm256_storeu_ps(resets+c,sigmoid8(_mm256_add_ps(_mm256_loadu_ps(a+r*192+c),_mm256_loadu_ps(b+r*192+c))));
             _mm256_storeu_ps(updates+c,sigmoid8(_mm256_add_ps(_mm256_loadu_ps(a+r*192+64+c),_mm256_loadu_ps(b+r*192+64+c))));
+#endif
         }
         for (int c=0; c<64; c+=8) {
             __m256 reset=_mm256_loadu_ps(resets+c),update=_mm256_loadu_ps(updates+c);
+#if DPDF_MODEL_SIZE == 8
+            __m256 candidate=tanh8(ordered_fma(reset, _mm256_loadu_ps(b+r*192+128+c), _mm256_loadu_ps(a+r*192+128+c)));
+            __m256 result=ordered_fma(_mm256_sub_ps(_mm256_loadu_ps(old+r*64+c),candidate), update, candidate);
+#else
             __m256 candidate=tanh8(_mm256_fmadd_ps(reset,_mm256_loadu_ps(b+r*192+128+c),_mm256_loadu_ps(a+r*192+128+c)));
             __m256 result=_mm256_fmadd_ps(update,_mm256_sub_ps(_mm256_loadu_ps(old+r*64+c),candidate),candidate);
+#endif
             _mm256_storeu_ps(out+r*64+c,result);
         }
     }

@@ -1,4 +1,7 @@
 #include "extended_ops.h"
+#ifdef DPDF_MODEL8_K256_STRIPE
+#include "int8_matrix.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -19,21 +22,32 @@ void dpdf_dense_destroy(dpdf_dense *d) {
 #endif
     free(d);
 }
-dpdf_dense *dpdf_dense_create(const float *w,const float *bias,int k,int n,int precision,int tiled) {
+static dpdf_dense *dense_create(const float *w,const float *bias,int k,int n,int precision,int tiled,int gru256) {
+    (void)gru256;
     if (!w || k<=0 || k>512 || n<=0 || n>1024 || (precision!=0 && precision!=8 && precision!=16)) return NULL;
     if ((precision==8 && !dpdf_has_avx2()) || (precision==16 && !dpdf_has_fp16())) return NULL;
     if (tiled && (tiled!=64 || n%64)) return NULL;
     dpdf_dense *d=calloc(1,sizeof(*d)); if (!d) return NULL;
     d->k=k; d->n=n; d->kp=(k+7)/8*8; d->np=precision==8 ? (n+7)/8*8 : (n+31)/32*32; d->precision=precision; /* INT8 has an exact eight-output tail. */
-    d->w=calloc((size_t)d->kp*d->np,sizeof(float));
     d->bias=calloc(d->np,sizeof(float));
+    if (!d->bias) { dpdf_dense_destroy(d); return NULL; }
+    int needs_fp32=1;
+#if defined(DPDF_X86_DISPATCH) && defined(DPDF_LAB_DENSE_STRIPE_INIT)
+    if (precision==8 && gru256 && dpdf_qtry_create_striped256(w,&d->q)) {
+        if (!d->q) { dpdf_dense_destroy(d); return NULL; }
+        needs_fp32=0;
+    }
+#endif
+    if (needs_fp32) d->w=calloc((size_t)d->kp*d->np,sizeof(float));
     if (d->k!=d->kp) d->x=calloc((size_t)48*d->kp,sizeof(float));
     if (d->n!=d->np) d->y=malloc((size_t)48*d->np*sizeof(float));
-    if (!d->w || !d->bias || (d->k!=d->kp && !d->x) || (d->n!=d->np && !d->y)) { dpdf_dense_destroy(d); return NULL; }
-    for (int j=0;j<k;++j) for (int c=0;c<n;++c) {
-        float v=w[tiled?(c/64)*k*64+j*64+c%64:j*n+c];
-        if (!isfinite(v) || (precision==16 && fabsf(v)>65504)) { dpdf_dense_destroy(d); return NULL; }
-        d->w[j*d->np+c]=v;
+    if ((needs_fp32 && !d->w) || (d->k!=d->kp && !d->x) || (d->n!=d->np && !d->y)) { dpdf_dense_destroy(d); return NULL; }
+    if (needs_fp32) {
+        for (int j=0;j<k;++j) for (int c=0;c<n;++c) {
+            float v=w[tiled?(c/64)*k*64+j*64+c%64:j*n+c];
+            if (!isfinite(v) || (precision==16 && fabsf(v)>65504)) { dpdf_dense_destroy(d); return NULL; }
+            d->w[j*d->np+c]=v;
+        }
     }
     if (bias) memcpy(d->bias,bias,n*sizeof(float));
     d->affine=dpdf_affine_scalar;
@@ -43,14 +57,26 @@ dpdf_dense *dpdf_dense_create(const float *w,const float *bias,int k,int n,int p
         d->half=malloc((size_t)d->kp*d->np*sizeof(uint16_t));
         if (!d->half) { dpdf_dense_destroy(d); return NULL; }
         dpdf_pack_fp16(d->w,d->half,(size_t)d->kp*d->np);
-    } else if (precision==8) {
+    } else if (precision==8 && !d->q) {
+#ifdef DPDF_MODEL8_K256_STRIPE
+        d->q=gru256 ? dpdf_qcreate_gru256(d->w) : dpdf_qcreate(d->w,d->kp,d->np);
+#else
         d->q=dpdf_qcreate(d->w,d->kp,d->np);
+#endif
         if (!d->q) { dpdf_dense_destroy(d); return NULL; }
     }
     if (precision) { free(d->w); d->w=NULL; }
 #endif
     return d;
 }
+dpdf_dense *dpdf_dense_create(const float *w,const float *bias,int k,int n,int precision,int tiled) {
+    return dense_create(w,bias,k,n,precision,tiled,0);
+}
+#ifdef DPDF_MODEL8_K256_STRIPE
+dpdf_dense *dpdf_dense_create_gru256(const float *w,const float *bias,int precision) {
+    return dense_create(w,bias,256,768,precision,64,1);
+}
+#endif
 int dpdf_dense_run_cm64(dpdf_dense *d,const float *x,float *y,int rows) {
 #ifdef DPDF_X86_DISPATCH
     if(d->precision==8 && d->k==64 && d->n==64)

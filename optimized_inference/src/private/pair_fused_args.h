@@ -6,6 +6,8 @@
 /* Private Linux x86-64 SysV leaf contract, exactly four K64 activation rows.
  * Weight tiles each contain 64*8 packed bytes; each metadata vector has8 lanes.
  * Each output row writes8 floats, with stride_bytes bytes between rows.
+ * Weight sums are the signed sums of 64 packed int8 weights. Each
+ * activation zero point is a nonnegative byte value.
  * All inputs/metadata remain read-only; normal native callers own each output.
  */
 typedef struct {
@@ -36,4 +38,7 @@ _Static_assert(offsetof(dpdf_pair_fused_args,stride_bytes)==88,"Fused-pair strid
 _Static_assert(offsetof(dpdf_pair_fused_args,activation_scale)==96,"Fused-pair scale offset");
 _Static_assert(offsetof(dpdf_pair_fused_args,zero_point)==112,"Fused-pair zero-point offset");
 void dpdf_qaffine4pair64_fused_avx2(const dpdf_pair_fused_args *);
+#ifdef DPDF_LAB_WIDE_PAIR
+void dpdf_qaffine4pair64_packed512(const dpdf_pair_fused_args *);
+#endif
 #endif

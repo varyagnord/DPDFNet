@@ -11,6 +11,9 @@
 #define dpdf_block_bytes dpdfnet2_private_block_bytes
 #define dpdf_conv dpdfnet2_private_conv
 #define dpdf_conv_row_avx2 dpdfnet2_private_conv_row_avx2
+#define dpdf_conv3_avx2 dpdfnet2_private_conv3_avx2
+#define dpdf_conv3_avx512f dpdfnet2_private_conv3_avx512f
+#define dpdf_conv3_edges dpdfnet2_private_conv3_edges
 #define dpdf_conv_row_pair_avx2 dpdfnet2_private_conv_row_pair_avx2
 #define dpdf_convop dpdfnet2_private_convop
 #define dpdf_convop_bytes dpdfnet2_private_convop_bytes
@@ -30,6 +33,7 @@
 #define dpdf_dprnn dpdfnet2_private_dprnn
 #define dpdf_full dpdfnet2_private_full
 #define dpdf_gates_avx2 dpdfnet2_private_gates_avx2
+#define dpdf_gates_avx512f dpdfnet2_private_gates_avx512f
 #define dpdf_gates_fn dpdfnet2_private_gates_fn
 #define dpdf_gates_scalar dpdfnet2_private_gates_scalar
 #define dpdf_generated_gru256_exact_avx2 dpdfnet2_private_generated_gru256_exact_avx2
@@ -59,6 +63,12 @@
 #define dpdf_qaffine dpdfnet2_private_qaffine
 #define dpdf_qaffine256_fused_avx2 dpdfnet2_private_qaffine256_fused_avx2
 #define dpdf_qaffine4pair64_fused_avx2 dpdfnet2_private_qaffine4pair64_fused_avx2
+#define dpdf_qaffine4pair64_packed512 dpdfnet2_private_qaffine4pair64_packed512
+#define dpdf_qpair192_create dpdfnet2_private_qpair192_create
+#define dpdf_qpair192_bytes dpdfnet2_private_qpair192_bytes
+#define dpdf_qpair192_apply dpdfnet2_private_qpair192_apply
+#define dpdf_qpair192_avx2_quant dpdfnet2_private_qpair192_avx2_quant
+#define dpdf_qpair192_vnni_quant dpdfnet2_private_qpair192_vnni_quant
 #define dpdf_qaffine64_fused_avx2 dpdfnet2_private_qaffine64_fused_avx2
 #define dpdf_qaffine_pair dpdfnet2_private_qaffine_pair
 #define dpdf_qbytes dpdfnet2_private_qbytes
@@ -88,6 +98,7 @@
 #define dpdf_qdot4pair64_vnni dpdfnet2_private_qdot4pair64_vnni
 #define dpdf_qdot4pair96_vnni dpdfnet2_private_qdot4pair96_vnni
 #define dpdf_qaffine64_fused_vnni dpdfnet2_private_qaffine64_fused_vnni
+#define dpdf_qaffine64_held256 dpdfnet2_private_qaffine64_held256
 #define dpdf_qaffine256_fused_vnni dpdfnet2_private_qaffine256_fused_vnni
 #define dpdf_qaffine4pair64_fused_vnni dpdfnet2_private_qaffine4pair64_fused_vnni
 

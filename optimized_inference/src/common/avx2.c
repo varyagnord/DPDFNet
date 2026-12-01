@@ -287,12 +287,38 @@ static __attribute__((noinline)) void depthwise_stride3(const float *x,const flo
     }
 }
 
+#ifdef DPDF_LAB_DEPTHWISE_SHARED
+#include "depthwise_nan_guard.h"
+void dpdf_depthwise_taps_shared(const float *,const float *,const float *,float *,int,int,int,int,int);
+#ifdef DPDF_LAB_DEPTHWISE_WIDE
+void dpdf_depthwise_taps_wide(const float *,const float *,const float *,float *,int,int,int,int,int);
+#endif
+#endif
 int dpdf_depthwise_stride_avx2(const float *x,const float *w,const float *bias,float *y,
         int ci,int hi,int wi,int co,int ho,int wo,int kh,int kw,
         int sh,int sw,int ph,int pw,int group) {
     if (ci<=0 || group<=0 || hi!=1 || ho!=1 || kh!=1 || kw!=3 || sh!=1 || ph!=0 || pw!=1 ||
         group!=ci || co%group || (sw!=2 && sw!=3) || wi<8 ||
         wo!=(wi+2*pw-kw)/sw+1) return 0;
+#ifdef DPDF_LAB_DEPTHWISE_SHARED
+    const unsigned csr = _mm_getcsr();
+    const size_t output_count = (size_t)co * wo;
+    if (co > 0 && (csr & _MM_MASK_MASK) == _MM_MASK_MASK &&
+        depthwise_disjoint(y, output_count, x, (size_t)ci * wi) &&
+        depthwise_disjoint(y, output_count, w, (size_t)co * 3) &&
+        (!bias || depthwise_disjoint(y, output_count, bias, (size_t)co))) {
+#ifdef DPDF_LAB_DEPTHWISE_WIDE
+        if (__builtin_cpu_supports("avx512f"))
+            dpdf_depthwise_taps_wide(x,w,bias,y,ci,wi,co,wo,sw);
+        else
+#endif
+            dpdf_depthwise_taps_shared(x,w,bias,y,ci,wi,co,wo,sw);
+        if (!depthwise_has_nan(y, output_count))
+            return 1;
+        /* Replay the original NaN payload order and its exact sticky flags. */
+        _mm_setcsr(csr);
+    }
+#endif
     if(sw==3){depthwise_stride3(x,w,bias,y,ci,wi,co,wo);return 1;}
     const __m256i offsets=_mm256_setr_epi32(0,sw,2*sw,3*sw,4*sw,5*sw,6*sw,7*sw);
     int last=(wi+pw-kw)/sw+1;
@@ -426,7 +452,11 @@ static inline __m256 exp8(__m256 x) {
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.fffd0a0000000p-2f));
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.0000000000000p+0f));
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.0000020000000p+0f));
+#if DPDF_MODEL_SIZE == 8
+    __m256i e=_mm256_slli_epi32(_mm256_castps_si256(_mm256_add_ps(nf,_mm256_set1_ps(12583039.0f))),23);
+#else
     __m256i e=_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(nf),_mm256_set1_epi32(127)),23);
+#endif
     return _mm256_mul_ps(p,_mm256_castsi256_ps(e));
 }
 static inline __m256 exp8_nonpositive(__m256 x) {
@@ -441,7 +471,11 @@ static inline __m256 exp8_nonpositive(__m256 x) {
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.fffd0a0000000p-2f));
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.0000000000000p+0f));
     p=_mm256_fmadd_ps(p,r,_mm256_set1_ps(0x1.0000020000000p+0f));
+#if DPDF_MODEL_SIZE == 8
+    __m256i e=_mm256_slli_epi32(_mm256_castps_si256(_mm256_add_ps(nf,_mm256_set1_ps(12583039.0f))),23);
+#else
     __m256i e=_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(nf),_mm256_set1_epi32(127)),23);
+#endif
     return _mm256_mul_ps(p,_mm256_castsi256_ps(e));
 }
 static inline __m256 sigmoid8(__m256 x) {

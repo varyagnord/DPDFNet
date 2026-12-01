@@ -2,6 +2,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+#ifdef DPDF_LAB_DF_TEMPORAL
+#include "temporal_weights.h"
+#include <xmmintrin.h>
+#endif
 struct dpdf_dense {
     int k,n,kp,np,precision;
     float *w,*bias,*x,*y;
@@ -25,15 +30,25 @@ dpdf_dense *dpdf_dense_create(const float *w,const float *bias,int k,int n,int p
     if (tiled && (tiled!=64 || n%64)) return NULL;
     dpdf_dense *d=calloc(1,sizeof(*d)); if (!d) return NULL;
     d->k=k; d->n=n; d->kp=(k+7)/8*8; d->np=precision==8 ? (n+7)/8*8 : (n+31)/32*32; d->precision=precision; /* INT8 has an exact eight-output tail. */
-    d->w=calloc((size_t)d->kp*d->np,sizeof(float));
     d->bias=calloc(d->np,sizeof(float));
+    if (!d->bias) { dpdf_dense_destroy(d); return NULL; }
+    int needs_fp32=1;
+#if defined(DPDF_X86_DISPATCH) && defined(DPDF_LAB_DENSE_TILED256)
+    if (precision==8 && tiled==64 && k==256 && n==768 && dpdf_qtry_create_tiled64_256x768(w,&d->q)) {
+        if (!d->q) { dpdf_dense_destroy(d); return NULL; }
+        needs_fp32=0;
+    }
+#endif
+    if (needs_fp32) d->w=calloc((size_t)d->kp*d->np,sizeof(float));
     if (d->k!=d->kp) d->x=calloc((size_t)48*d->kp,sizeof(float));
     if (d->n!=d->np) d->y=malloc((size_t)48*d->np*sizeof(float));
-    if (!d->w || !d->bias || (d->k!=d->kp && !d->x) || (d->n!=d->np && !d->y)) { dpdf_dense_destroy(d); return NULL; }
-    for (int j=0;j<k;++j) for (int c=0;c<n;++c) {
-        float v=w[tiled?(c/64)*k*64+j*64+c%64:j*n+c];
-        if (!isfinite(v) || (precision==16 && fabsf(v)>65504)) { dpdf_dense_destroy(d); return NULL; }
-        d->w[j*d->np+c]=v;
+    if ((needs_fp32 && !d->w) || (d->k!=d->kp && !d->x) || (d->n!=d->np && !d->y)) { dpdf_dense_destroy(d); return NULL; }
+    if (needs_fp32) {
+        for (int j=0;j<k;++j) for (int c=0;c<n;++c) {
+            float v=w[tiled?(c/64)*k*64+j*64+c%64:j*n+c];
+            if (!isfinite(v) || (precision==16 && fabsf(v)>65504)) { dpdf_dense_destroy(d); return NULL; }
+            d->w[j*d->np+c]=v;
+        }
     }
     if (bias) memcpy(d->bias,bias,n*sizeof(float));
     d->affine=dpdf_affine_scalar;
@@ -43,7 +58,7 @@ dpdf_dense *dpdf_dense_create(const float *w,const float *bias,int k,int n,int p
         d->half=malloc((size_t)d->kp*d->np*sizeof(uint16_t));
         if (!d->half) { dpdf_dense_destroy(d); return NULL; }
         dpdf_pack_fp16(d->w,d->half,(size_t)d->kp*d->np);
-    } else if (precision==8) {
+    } else if (precision==8 && !d->q) {
         d->q=dpdf_qcreate(d->w,d->kp,d->np);
         if (!d->q) { dpdf_dense_destroy(d); return NULL; }
     }
@@ -92,7 +107,12 @@ size_t dpdf_dense_bytes(const dpdf_dense *d) {
 }
 
 struct dpdf_convop {
-    int ci,hi,wi,co,ho,wo,kh,kw,sh,sw,ph,pw,group,precision;
+    int ci,hi,wi,co,ho,wo,kh,kw,sh,sw,ph,pw,group;
+#ifdef DPDF_LAB_DF_TEMPORAL
+    uint16_t precision, temporal_admitted;
+#else
+    int precision;
+#endif
     float *w,*bias,*patch,*out;
     dpdf_dense **dense;
     dpdf_axpy_fn axpy;
@@ -116,6 +136,13 @@ dpdf_convop *dpdf_convop_create(const float *w,const float *bias,int ci,int hi,i
         c->w=malloc((size_t)co*k*4);c->bias=calloc(co,4);
         if (!c->w || !c->bias) { dpdf_convop_destroy(c); return NULL; }
         memcpy(c->w,w,(size_t)co*k*4); if (bias) memcpy(c->bias,bias,co*4);
+#ifdef DPDF_LAB_DF_TEMPORAL
+        if (c->axpy == dpdf_axpy_avx2 && ci == 32 && hi == 5 && wi == 96 &&
+            co == 5 && ho == 1 && wo == 96 && kh == 5 && kw == 1 &&
+            sh == 1 && sw == 1 && ph == 0 && pw == 0 && group == 1)
+            c->temporal_admitted = dpdf_temporal_finite(c->w, 800) &&
+                                   dpdf_temporal_finite(c->bias, 5);
+#endif
     } else {
         c->dense=calloc(group,sizeof(dpdf_dense *));c->patch=malloc((size_t)48*k*4);c->out=malloc((size_t)48*n*4);
         float *packed=malloc((size_t)k*n*4);
@@ -129,6 +156,37 @@ dpdf_convop *dpdf_convop_create(const float *w,const float *bias,int ci,int hi,i
     }
     return c;
 }
+
+#ifdef DPDF_LAB_SKIP_FUSION
+int dpdf_fused_skip_avx2(const float *, const float *, const float *, const float *, float *, int, int);
+
+int dpdf_convop_run_skip_relu_add(dpdf_convop *c, const float *input,
+                                 const float *skip, float *output) {
+    if (c->precision || c->axpy != dpdf_axpy_avx2 || c->hi != 1 || c->ho != 1 ||
+        c->ci != c->group || c->co != c->group || c->wi != c->wo || c->kh != 1 ||
+        c->kw != 1 || c->sh != 1 || c->sw != 1 || c->ph || c->pw)
+        return 0;
+    return dpdf_fused_skip_avx2(input, c->w, c->bias, skip, output, c->ci, c->wi);
+}
+#endif
+#ifdef DPDF_LAB_DF_TEMPORAL
+/* history is the canonical [5][64][96] state. Output buffers and state are
+ * disjoint. Masked exceptions permit scheduling across independent rows. */
+int dpdf_convop_run_temporal(dpdf_convop *left, dpdf_convop *right,
+                            const float *history, float *out0, float *out1) {
+    if (!left->temporal_admitted || !right->temporal_admitted ||
+        (_mm_getcsr() & 0x1f80u) != 0x1f80u)
+        return 0;
+    void (*convolve)(const float *, const float *, const float *, float *) = dpdf_df_temporal_avx2;
+#ifdef DPDF_LAB_DF_TEMPORAL_WIDE
+    if (__builtin_cpu_supports("avx512f"))
+        convolve = dpdf_df_temporal_avx512f;
+#endif
+    convolve(history, left->w, left->bias, out0);
+    convolve(history + 32 * 96, right->w, right->bias, out1);
+    return 1;
+}
+#endif
 void dpdf_convop_run(dpdf_convop *c,const float *x,float *y) {
     if (!c->precision) {
         dpdf_conv(c->axpy,x,c->w,c->bias,y,c->ci,c->hi,c->wi,c->co,c->ho,c->wo,c->kh,c->kw,c->sh,c->sw,c->ph,c->pw,c->group);

@@ -23,6 +23,15 @@ void dpdf_conv(dpdf_axpy_fn axpy, const float *x, const float *w, const float *b
     if (axpy==dpdf_axpy_avx2 && sw>1 &&
         dpdf_depthwise_stride_avx2(x,w,bias,y,ci,hi,wi,co,ho,wo,
                                    kh,kw,sh,sw,ph,pw,group)) return;
+#ifdef DPDF_LAB_CONV3
+    if (axpy == dpdf_axpy_avx2 && kw == 3 && wi >= 80) {
+        __typeof__(dpdf_conv3_avx2) *row = dpdf_conv3_avx2;
+#ifdef DPDF_LAB_CONV3_WIDE
+        if (__builtin_cpu_supports("avx512f")) row = dpdf_conv3_avx512f;
+#endif
+        if (row(x,w,bias,y,ci,hi,wi,co,ho,wo,kh,kw,sh,sw,ph,pw,group)) return;
+    }
+#endif
     if (axpy==dpdf_axpy_avx2 && dpdf_conv_row_avx2(x,w,bias,y,ci,hi,wi,co,ho,wo,
                                                kh,kw,sh,sw,ph,pw,group)) return;
 #endif

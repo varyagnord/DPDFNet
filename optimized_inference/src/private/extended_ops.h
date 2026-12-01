@@ -13,5 +13,17 @@ size_t dpdf_dense_bytes(const dpdf_dense *);
 dpdf_convop *dpdf_convop_create(const float *,const float *,int,int,int,int,int,int,int,int,int,int,int,int,int,int);
 void dpdf_convop_destroy(dpdf_convop *);
 void dpdf_convop_run(dpdf_convop *,const float *,float *);
+
+#ifdef DPDF_LAB_DF_TEMPORAL
+int dpdf_convop_run_temporal(dpdf_convop *, dpdf_convop *, const float *, float *, float *);
+void dpdf_df_temporal_avx2(const float *, const float *, const float *, float *);
+#ifdef DPDF_LAB_DF_TEMPORAL_WIDE
+void dpdf_df_temporal_avx512f(const float *, const float *, const float *, float *);
+#endif
+#endif
+
+#ifdef DPDF_LAB_SKIP_FUSION
+int dpdf_convop_run_skip_relu_add(dpdf_convop *, const float *, const float *, float *);
+#endif
 size_t dpdf_convop_bytes(const dpdf_convop *);
 #endif

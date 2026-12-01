@@ -30,7 +30,19 @@ int main(int argc, char **argv) {
         dpdfnet_model *a = dpdfnet_create(id, w, info->weight_floats);
         dpdfnet_model *b = dpdfnet_create(id, w, info->weight_floats);
         CHECK(a && b);
-        CHECK(dpdfnet_owned_bytes(a) == (index ? 5328964U : 3988336U));
+        size_t expected_bytes = index ? 5328964U : 3988336U;
+#ifdef DPDF_LAB_WIDE_PAIR
+        const size_t recurrent_blocks = index ? 16U : 4U;
+        expected_bytes += recurrent_blocks * sizeof(void *);
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vnni")) {
+            const size_t old_matrix = 2U * sizeof(int) + 6U * sizeof(void *) + 64U * 192U + 63U + 192U * 8U;
+            const size_t pair_metadata = (sizeof(void *) + 2U * 192U * 8U + 63U) & ~(size_t)63U;
+            expected_bytes -= recurrent_blocks * (2U * old_matrix - pair_metadata - 2U * 64U * 192U);
+        }
+#endif
+        CHECK(dpdfnet_owned_bytes(a) == expected_bytes);
+        CHECK(dpdfnet_owned_bytes(b) == expected_bytes);
         memset(w, 0, info->weight_floats * sizeof(float)); free(w); /* Contexts own their weights. */
         float *s = malloc(info->state_floats * sizeof(float));
         float *t = malloc(info->state_floats * sizeof(float));

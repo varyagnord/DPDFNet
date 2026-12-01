@@ -7,11 +7,38 @@
 #include <string.h>
 
 #include "int8_matrix.h"
+#ifdef DPDF_LAB_QPACK_W7_AVX2
+#include "w7_pack_avx2.h"
+#endif
 void dpdf_qdestroy(dpdf_qmatrix *q) {
     if (q) { free(q->packed_allocation); free(q->scale); free(q->sum); free(q); }
 }
-dpdf_qmatrix *dpdf_qcreate(const float *w,int k,int n) {
-    if (!w || k<=0 || k>512 || k%8 || n<=0 || n%8) return NULL;
+#ifdef DPDF_LAB_WIDE_PAIR
+/* Rows of 32 bytes retain the original N8 pack; 64 interleave two directions. */
+static int pack_weights(const float *w, int k, int n, int8_t *packed, int stride,
+                        float *scales, int32_t *sums) {
+#ifdef DPDF_LAB_QPACK_W7_AVX2
+    if (stride==64 && pack_w7_avx2(w,k,n,packed,64,scales,sums))
+        return 1;
+#endif
+    for (int c=0;c<n;++c) {
+        float maximum=0;
+        sums[c]=0;
+        for (int j=0;j<k;++j) { if (!isfinite(w[j*n+c])) return 0; maximum=fmaxf(maximum,fabsf(w[j*n+c])); }
+        float scale=maximum>0 ? maximum/63.0f : 1.0f; scales[c]=scale;
+        for (int j=0;j<k;++j) {
+            int v=(int)nearbyintf(w[j*n+c]/scale);
+            if (v>63) v=63;
+            if (v< -63) v= -63;
+            /* Each vector contains four K entries for each of eight outputs. */
+            packed[((c/8)*(k/4)+j/4)*stride+(c%8)*4+j%4]=(int8_t)v;
+            sums[c]+=v;
+        }
+    }
+    return 1;
+}
+#endif
+static dpdf_qmatrix *allocate_qmatrix(int k,int n) {
     dpdf_qmatrix *q=calloc(1,sizeof(*q)); if (!q) return NULL;
     q->k=k; q->n=n;
     q->affine=dpdf_qaffine_avx2; q->pair=dpdf_qaffine_pair_avx2;
@@ -24,6 +51,38 @@ dpdf_qmatrix *dpdf_qcreate(const float *w,int k,int n) {
     if (q->packed_allocation) q->packed=(int8_t *)(((uintptr_t)q->packed_allocation+63)&~(uintptr_t)63);
     q->scale=malloc(n*sizeof(float)); q->sum=calloc(n,sizeof(int32_t));
     if (!q->packed || !q->scale || !q->sum) { dpdf_qdestroy(q); return NULL; }
+    return q;
+}
+
+#ifdef DPDF_LAB_DENSE_TILED256
+#include "dense_tiled256_avx2.h"
+int dpdf_qtry_create_tiled64_256x768(const float *weights,dpdf_qmatrix **result)
+{
+    _Alignas(32) uint32_t maxima[N];
+    if (!collect_dense_maxima(weights,maxima))
+        return 0;
+    dpdf_qmatrix *q=allocate_qmatrix(K,N);
+    if (q)
+        pack_dense_k256_avx2(weights,maxima,q->packed,q->scale,q->sum);
+    *result=q;
+    return 1;
+}
+#endif
+
+dpdf_qmatrix *dpdf_qcreate(const float *w,int k,int n) {
+    if (!w || k<=0 || k>512 || k%8 || n<=0 || n%8) return NULL;
+    dpdf_qmatrix *q=allocate_qmatrix(k,n);
+    if (!q) return NULL;
+#ifdef DPDF_LAB_QPACK_W7_AVX2
+    if (pack_w7_avx2(w,k,n,q->packed,32,q->scale,q->sum))
+        return q;
+#endif
+#ifdef DPDF_LAB_WIDE_PAIR
+    if (!pack_weights(w, k, n, q->packed, 32, q->scale, q->sum)) {
+        dpdf_qdestroy(q);
+        return NULL;
+    }
+#else
     for (int c=0;c<n;++c) {
         float maximum=0;
         for (int j=0;j<k;++j) { if (!isfinite(w[j*n+c])) { dpdf_qdestroy(q); return NULL; } maximum=fmaxf(maximum,fabsf(w[j*n+c])); }
@@ -37,11 +96,43 @@ dpdf_qmatrix *dpdf_qcreate(const float *w,int k,int n) {
             q->sum[c]+=v;
         }
     }
+#endif
     return q;
 }
 size_t dpdf_qbytes(const dpdf_qmatrix *q) {
     return q ? sizeof(*q)+(size_t)q->k*q->n+63+(size_t)q->n*8 : 0;
 }
+
+#ifdef DPDF_LAB_WIDE_PAIR
+dpdf_qpair192 *dpdf_qpair192_create(const float *forward, const float *reverse) {
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512vnni"))
+        return NULL;
+    dpdf_qpair192 *pair = aligned_alloc(_Alignof(dpdf_qpair192), sizeof(*pair));
+    if (!pair)
+        return NULL;
+    if (!pack_weights(forward, 64, 192, pair->weights, 64, pair->scales[0], pair->sums[0]) ||
+        !pack_weights(reverse, 64, 192, pair->weights + 32, 64, pair->scales[1], pair->sums[1])) {
+        free(pair);
+        return NULL;
+    }
+    pair->transform = dpdf_qpair192_avx2_quant;
+#ifdef DPDF_HAS_AVX_VNNI
+    if (dpdf_has_avx_vnni())
+        pair->transform = dpdf_qpair192_vnni_quant;
+#endif
+    return pair;
+}
+
+size_t dpdf_qpair192_bytes(const dpdf_qpair192 *pair) {
+    return pair ? sizeof(*pair) : 0;
+}
+
+void dpdf_qpair192_apply(const dpdf_qpair192 *pair, const float *x, const float *forward_bias,
+                        const float *reverse_bias, float *forward, float *reverse, int rows) {
+    pair->transform(pair, x, forward_bias, reverse_bias, forward, reverse, rows);
+}
+#endif
 
 /* Select at matrix creation, never inside a dot-product loop. */
 int dpdf_has_avx_vnni(void) {
